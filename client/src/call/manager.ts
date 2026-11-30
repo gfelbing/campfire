@@ -130,6 +130,11 @@ export class CallManager {
   private silent = new Set<string>();
   /** The call roster including ourselves (from `call_start`/`call_join`). */
   private roster: UserBrief[] = [];
+  /** B4: the latest `call_start` re-sync that arrived while the auto-join
+   *  media prompt was open ("joining") — the in-flight join applies this
+   *  (fresh roster + fresh single-use ticket) instead of the stale one it
+   *  was started with. `reset()` clears it. */
+  private pendingResync: { participants: UserBrief[]; ticket?: string } | null = null;
   private localStream: MediaStream | null = null;
   /** The mic track as published (the raw capture): mute toggles and
    *  `getSettings().deviceId` read it. */
@@ -331,6 +336,15 @@ export class CallManager {
       this.pushPeers();
       return;
     }
+    if (this.phase.p === "joining") {
+      // B4: a re-sync while the media prompt is open (a newcomer joined:
+      // fresh roster + fresh single-use ticket) must not be dropped —
+      // the in-flight auto-join would otherwise enter with the stale
+      // roster/ticket it was started with. Stash it; the join's
+      // resolution applies it (below).
+      this.pendingResync = { participants, ticket };
+      return;
+    }
     if (this.phase.p !== "idle") return;
     // Auto-join: the server pulled us into a bubble. `getUserMedia` here —
     // walking close is the user's intent (docs/arch/protocol.md relaxed prompt).
@@ -344,7 +358,21 @@ export class CallManager {
         this.reset();
         return;
       }
-      this.enterCall(participants, ticket);
+      // The call may have ended — or we may have hung up — while the
+      // prompt was open: a reset left "joining", and entering a call that
+      // no longer exists with a stale roster/ticket is worse than no
+      // call. Release the freshly acquired media instead.
+      if (this.phase.p !== "joining") {
+        this.reset();
+        return;
+      }
+      // B4: apply the newest re-sync that arrived while the prompt was
+      // open — its roster supersedes the one this join was started with
+      // (a newcomer), and its ticket the single-use one the original
+      // `call_start` carried.
+      const resync = this.pendingResync;
+      this.pendingResync = null;
+      this.enterCall(resync?.participants ?? participants, resync?.ticket ?? ticket);
     })();
   }
 
@@ -915,6 +943,7 @@ export class CallManager {
     this.presence.clear();
     this.silent.clear();
     this.roster = [];
+    this.pendingResync = null;
     this.localStream?.getTracks().forEach((t) => t.stop());
     this.localStream = null;
     // Stopping the mic track releases the device; closing the graph
