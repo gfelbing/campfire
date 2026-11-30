@@ -1402,6 +1402,32 @@ fn create_proximity_call(
     // pairwise scan sweeps a rightward window instead of walking the whole
     // list for every candidate (it ran O(n²) every tick, worst case the
     // room cap, twice a second).
+    // Existing calls with a free seat, with their areas cached once per
+    // tick (the same one-centroid-per-call pattern as bubble_joins).
+    struct OpenCall<'a> {
+        center: (f32, f32),
+        rect: Option<&'a campfire_maps::Zone>,
+        zone_call: bool,
+    }
+    impl<'a> OpenCall<'a> {
+        fn covers(&self, pos: (f32, f32)) -> bool {
+            if self.zone_call {
+                self.rect.is_some_and(|z| z.contains(pos.0, pos.1))
+            } else {
+                dist(self.center, pos) < BUBBLE_RADIUS
+            }
+        }
+    }
+    let open_calls: Vec<OpenCall<'_>> = entry
+        .calls
+        .iter()
+        .filter(|c| c.participants.len() < world.call_cap)
+        .map(|c| OpenCall {
+            center: center_of_call(entry, c),
+            rect: zone_rect(map, &c.zone),
+            zone_call: c.zone.is_some(),
+        })
+        .collect();
     candidates.sort_by(|a, b| a.1.0.total_cmp(&b.1.0).then_with(|| a.0.cmp(&b.0)));
     for i in 0..candidates.len() {
         let xi = candidates[i].1.0;
@@ -1410,6 +1436,18 @@ fn create_proximity_call(
                 break;
             }
             if dist(candidates[i].1, candidates[j].1) < BUBBLE_RADIUS {
+                // Simultaneous arrivals must fill the call that already
+                // covers them, not stall in parallel pairs: bubble_joins
+                // only draws users who are in *no* call, so a pair that
+                // forms its own call here would never merge back. A
+                // covered pair is skipped; the over-cap pair (every
+                // covering call full) still gets its own bubble.
+                if open_calls
+                    .iter()
+                    .any(|c| c.covers(candidates[i].1) && c.covers(candidates[j].1))
+                {
+                    continue;
+                }
                 let a = candidates[i].clone();
                 let b = candidates[j].clone();
                 let call = call::Call {
@@ -1853,6 +1891,86 @@ mod tests {
             !roster.iter().any(|pb| pb.id == c.id),
             "c is not in the bubble"
         );
+    }
+
+    #[test]
+    fn twelve_at_the_spawn_tile_form_one_capped_call() {
+        // P1.6 (10-way scale, server half of tools/e2e/moqn.js): twelve
+        // users pile onto the map's spawn tile at once — the e2e tabs
+        // spawn there and stand still. One call must fill to the default
+        // cap (10); the two over-cap users form their own bystander
+        // bubble (a second, smaller call — never extra seats).
+        // Before the covered-pair guard, simultaneous arrivals stalled in
+        // six parallel two-person calls (create_proximity_call pairs the
+        // bystanders before bubble_joins can absorb them, and joins only
+        // draw users who are in no call).
+        let world = World::new(test_maps());
+        let spawn = world.map("office").unwrap().spawn;
+        let users: Vec<TestUser> = (0..12)
+            .map(|i| join_user(&world, "office", &format!("n{i}")))
+            .collect();
+        // 12 arrivals + filling the capped call (one joiner per tick) +
+        // the bystander bubble forming.
+        for _ in 0..30 {
+            world.tick();
+        }
+        let sizes = {
+            let rooms = world.rooms.lock().unwrap();
+            let entry = rooms.get("office").unwrap();
+            let mut sizes: Vec<usize> = entry.calls.iter().map(|c| c.participants.len()).collect();
+            sizes.sort_unstable();
+            sizes
+        };
+        assert_eq!(
+            sizes,
+            vec![2, 10],
+            "one capped call plus the bystander bubble"
+        );
+        // A seat frees: one participant walks out of the radius and is
+        // dropped; the capped call backfills from them when they walk
+        // back (docs/ops/README.md, call cap).
+        let leaver = {
+            let rooms = world.rooms.lock().unwrap();
+            let entry = rooms.get("office").unwrap();
+            let big = entry
+                .calls
+                .iter()
+                .find(|c| c.participants.len() == 10)
+                .unwrap();
+            big.participants.keys().next().unwrap().clone()
+        };
+        place(&world, "office", &leaver, 100.5, 100.5);
+        for _ in 0..5 {
+            world.tick();
+        }
+        {
+            let rooms = world.rooms.lock().unwrap();
+            let entry = rooms.get("office").unwrap();
+            assert!(
+                !entry
+                    .calls
+                    .iter()
+                    .any(|c| c.participants.contains_key(&leaver)),
+                "the walker-out is dropped"
+            );
+        }
+        // Walk back: a seat is free, so the capped call backfills from
+        // them (the two bystanders are in their own bubble and do not
+        // queue for it).
+        place(&world, "office", &leaver, spawn.0, spawn.1);
+        for _ in 0..5 {
+            world.tick();
+        }
+        {
+            let rooms = world.rooms.lock().unwrap();
+            let entry = rooms.get("office").unwrap();
+            let mut sizes: Vec<usize> = entry.calls.iter().map(|c| c.participants.len()).collect();
+            sizes.sort_unstable();
+            assert_eq!(sizes, vec![2, 10], "the freed seat backfilled");
+        }
+        // Keep the TestUsers (their channel endpoints) alive until the
+        // test ends; dropping them would disconnect the sessions.
+        let _ = users;
     }
 
     #[test]
