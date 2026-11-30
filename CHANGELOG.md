@@ -4,6 +4,51 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.25] — 2026-11-30
+
+The loss-hunting release: MoQ calls can now be put through reproducible
+packet loss and reordering without root, per-downlink counters identify
+the resulting audio artifacts, and one tile-sized camera rendition keeps
+multi-party video from consuming the headroom audio needs.
+
+### Added
+
+- A user-space loss/reorder proxy for the MoQ browser harnesses
+  (`just moq-lossy`, or `--loss`/`--reorder`/`--delay` on the two-party
+  runner) degrades the QUIC path in both directions without `tc` or root;
+  the TCP bootstrap passes through untouched. The e2e downlink hook now
+  accumulates decoded-timeline `gaps`/`gapMs`, playhead `reanchors`, ring
+  `underruns`, and the current `audioDelayTarget`, all surfaced in the
+  three-party report. `docs/dev/loss-reordering.md` records the
+  measurements, the remaining plan, and the approaches already rejected.
+- Your own theater PiP gets the same green speaking pulse as peer tiles.
+  A mic analyser drives it directly from the local stream, so it works
+  even though the PiP is muted to prevent echo.
+
+### Changed
+
+- Camera publication is simplified to one tile-sized rendition for
+  everyone: 320×240 at 20 fps, a 500 kbps cap, and two-second keyframes
+  (was 480×360 at 30 fps, 1.5 Mbps, and one-second keyframes). This
+  bounds per-participant media cost and shrinks the coincident keyframe
+  flights that starve audio in larger calls, without rewriting the
+  catalog as participants join and leave.
+- Dependencies and runtime: TypeScript 5.9 → 6.0, Pixi.js 8.23, Vite
+  8.4, ESLint 10.16, typescript-eslint 8.74, Vitest 5.1.2, Puppeteer
+  25.19, and the latest compatible Rust crate updates. Rust moves to
+  1.100.1 and Docker's Node 24 → 26 now matches CI. The vendored
+  `moq-net` moves to 0.3.24 with Campfire's announce-init, live-edge
+  serving-budget, and `try_update` patches re-applied; `h3-quinn` stays
+  patched because no release carries its teardown-panic fix. TypeScript
+  7 remains outside typescript-eslint's supported peer range.
+
+### Fixed
+
+- A wedged audio downlink is rebuilt promptly instead of being parked
+  in silence: the stall-recovery backoff is capped at 10 seconds rather
+  than 60, preventing the multi-party failure mode where several dead
+  downlinks left audio delay ratcheting while recovery waited.
+
 ## [0.0.24] — 2026-11-19
 
 The comfort release: the profile modal gets room to breathe, bald becomes
