@@ -233,6 +233,15 @@ before sharding prep so the tripwires exist when needed.
 
 ## Progress log
 
+- **2026-07-08 (cont. 3)** — P1.4 done in `6573152`: tick histogram with
+  edges 1/10/100/500 ms/1 s (a healthy tick is well under 1 ms), per-room
+  user gauge, call-seats gauge. Two bugs caught by the new unit test: the
+  render pass initially double-accumulated already-cumulative bucket counts,
+  and `AtomicU64` bucket array needed the const edge list declared as an
+  array-of-refs for `format!`. (Also: an earlier attempt at adjacent
+  string-literal `format!` strings hit a lexer quirk — switched to
+  per-line `push_str`.) `just ci` green.
+
 - **2026-07-08 (cont. 2)** — P1.1+P1.2 done in `dd25a24`: `DEFAULT_ROOM_CAP
   = 100` / `DEFAULT_CALL_CAP = 10` in world.rs; `World` gained `room_cap` /
   `call_cap` fields with `with_room_cap`/`with_call_cap` builders (tests);
