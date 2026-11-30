@@ -16,7 +16,7 @@ all media relayed by the built-in MoQ SFU — never peer-to-peer.
 
 ```sh
 helm install campfire \
-  oci://ghcr.io/gfelbing/helm/campfire --version 0.1.0 \
+  oci://ghcr.io/gfelbing/helm/campfire --version 0.0.30 \
   --set domain=campfire.example.com \
   --set certificate.issuerRef.name=letsencrypt-prod
 ```

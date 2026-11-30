@@ -8,7 +8,6 @@
 | [`arch/protocol.md`](arch/protocol.md) | realtime protocol message catalogue + call semantics |
 | [`arch/client.md`](arch/client.md) | the web client: rendering, movement, realtime, layout |
 | [`arch/moq-sfu.md`](arch/moq-sfu.md) | the MoQ SFU media architecture: media model, fan-out, tickets, client pipelines |
-| [`arch/moq-spike-results.md`](arch/moq-spike-results.md) | historical transport measurements that shaped the SFU's tuning |
 | [`dev/README.md`](dev/README.md) | developing: prerequisites, dev loop, `just` tasks, repository layout |
 | [`dev/testing.md`](dev/testing.md) | test suites: unit, integration, E2E, load — and how to run them |
 | [`ops/README.md`](ops/README.md) | deployment/administration: Docker, Helm, TLS, auth, metrics, logs, limits |

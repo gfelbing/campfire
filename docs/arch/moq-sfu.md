@@ -8,10 +8,6 @@ WebTransport connection per client. Call state (who is in which call) is
 computed by the world ([`protocol.md`](protocol.md)); the SFU is the relay
 underneath it.
 
-This doc describes the architecture as it is. The transport-tuning
-measurements behind some choices are in
-[`moq-spike-results.md`](moq-spike-results.md) (historical record).
-
 ## The shape
 
 ```
