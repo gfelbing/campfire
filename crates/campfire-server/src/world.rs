@@ -1118,15 +1118,34 @@ impl World {
             .collect()
     }
 
-    /// The room with an active bubble in it (docs/arch/protocol.md): one per room at
-    /// most, so the count is the number of live bubbles.
-    pub fn call_count(&self) -> usize {
-        self.rooms
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|r| !r.calls.is_empty())
-            .count()
+    /// The world's gauges for the `/metrics` scrape (docs/ops/README.md),
+    /// read under one lock so they are consistent with a single tick:
+    /// totals plus the per-room user counts and the seats filled across
+    /// the active calls.
+    pub fn scrape_gauges(&self) -> crate::metrics::WorldGauges {
+        let rooms = self.rooms.lock().unwrap();
+        let mut room_users = Vec::with_capacity(rooms.len());
+        let mut users = 0u64;
+        let mut calls = 0usize;
+        let mut call_participants = 0usize;
+        for (id, room) in &*rooms {
+            users += room.users.len() as u64;
+            room_users.push((id.clone(), room.users.len() as u64));
+            if !room.calls.is_empty() {
+                calls += 1;
+            }
+            for call in &room.calls {
+                call_participants += call.participants.len();
+            }
+        }
+        room_users.sort_by(|a, b| a.0.cmp(&b.0));
+        crate::metrics::WorldGauges {
+            users,
+            rooms: rooms.len() as u64,
+            calls: calls as u64,
+            call_participants: call_participants as u64,
+            room_users,
+        }
     }
 }
 

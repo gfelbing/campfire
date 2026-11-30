@@ -90,6 +90,11 @@ HTTP/3 and the WebTransport session): [`../arch/decisions.md`](../arch/decisions
   `RUST_LOG=info`), `--log-json` for shippers.
 - Prometheus scrapes `/metrics` **over HTTP/3** (it is part of the UDP data
   path — the scraper needs `--http3` support or the TCP bootstrap path).
+  The useful ones: `campfire_users_by_room` (the map is the scale-out unit —
+  watch rooms individually), `campfire_call_participants` (seats filled
+  against the call cap), and the `campfire_tick_seconds` histogram — a
+  p99 above a few ms means the tick is falling behind its 50 ms cadence
+  (`histogram_quantile(0.99, sum by (le) (rate(campfire_tick_seconds_bucket[5m])))`).
 - `/healthz` is the liveness probe.
 - Graceful shutdown on `SIGINT`/`SIGTERM`.
 

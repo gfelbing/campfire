@@ -179,8 +179,9 @@ pub fn router(state: AppState) -> Router {
 /// Prometheus text exposition (docs/ops/README.md); the world's gauges are read
 /// here so they are consistent with the moment of the scrape.
 async fn metrics_endpoint(State(state): State<AppState>) -> impl axum::response::IntoResponse {
-    let (users, rooms) = state.world.stats();
-    let calls = state.world.call_count();
+    // The world's gauges are read under one lock, so they are consistent
+    // with the moment of the scrape.
+    let world = state.world.scrape_gauges();
     // SFU gauges: live origins + the media traffic through the moq-net
     // stats registry (docs/arch/moq-sfu.md).
     let (objects_in, bytes_in, objects_out, bytes_out) = state.moq.traffic();
@@ -193,9 +194,7 @@ async fn metrics_endpoint(State(state): State<AppState>) -> impl axum::response:
     };
     (
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        state
-            .metrics
-            .render((users as u64, rooms as u64, calls as u64), &moq),
+        state.metrics.render(&world, &moq),
     )
 }
 

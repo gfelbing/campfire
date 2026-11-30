@@ -34,8 +34,12 @@ struct Counters {
     dg_out_bytes: AtomicU64,
     /// Rejected requests by the rate limiters (docs/ops/README.md).
     rate_limit_hits: AtomicU64,
-    /// Tick-loop time: total seconds spent inside `World::tick` and how
-    /// many ticks ran (scrape → mean; spikes show up in the rate).
+    /// Tick durations in fixed buckets (docs/ops/README.md): a p99 needs a
+    /// histogram, not a mean. Bucket edges in microseconds; the
+    /// `+Inf` bucket is the `ticks` counter itself.
+    tick_bucket: [AtomicU64; TICK_BUCKETS_US.len()],
+    /// Tick-loop time: total microseconds inside `World::tick` (the
+    /// histogram's `_sum`) and how many ticks ran (its `_count`).
     tick_micros: AtomicU64,
     ticks: AtomicU64,
     /// MoQ SFU media sessions (docs/arch/moq-sfu.md): currently open,
@@ -44,6 +48,27 @@ struct Counters {
     moq_sessions: AtomicU64,
     moq_session_total: AtomicU64,
     moq_session_rejected: AtomicU64,
+}
+
+/// Tick-duration histogram bucket edges, microseconds: a healthy tick is
+/// well under a millisecond; the edges mark 10× steps up to half a second
+/// (a tick that long starves the 50 ms cadence badly).
+const TICK_BUCKETS_US: [u64; 5] = [1_000, 10_000, 100_000, 500_000, 1_000_000];
+
+/// World-derived gauges, read at scrape time (always consistent with the
+/// tick running at that moment).
+#[derive(Clone, Default)]
+pub struct WorldGauges {
+    /// Users currently in all rooms.
+    pub users: u64,
+    /// Rooms currently occupied.
+    pub rooms: u64,
+    /// Rooms with at least one active call (docs/arch/protocol.md).
+    pub calls: u64,
+    /// Seats filled across the active calls.
+    pub call_participants: u64,
+    /// Per-occupied-room user counts, sorted by map id.
+    pub room_users: Vec<(String, u64)>,
 }
 
 /// MoQ SFU gauges that live outside [`Counters`]: the per-call media
@@ -104,8 +129,13 @@ impl Metrics {
         self.inner.rate_limit_hits.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record one tick's wall-clock duration.
+    /// Record one tick's wall-clock duration (histogram + sum for rates).
     pub fn tick(&self, micros: u64) {
+        for (i, edge) in TICK_BUCKETS_US.iter().enumerate() {
+            if micros <= *edge {
+                self.inner.tick_bucket[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         self.inner.tick_micros.fetch_add(micros, Ordering::Relaxed);
         self.inner.ticks.fetch_add(1, Ordering::Relaxed);
     }
@@ -125,14 +155,13 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Render the exposition format. `world_gauges` is
-    /// `(users, rooms, calls)` from the world at scrape time; `moq` carries
-    /// the SFU's gauges (live origins + media traffic, docs/arch/moq-sfu.md).
-    pub fn render(&self, world_gauges: (u64, u64, u64), moq: &MoqGauges) -> String {
-        let (users, rooms, calls) = world_gauges;
+    /// Render the exposition format. `world` carries the world's gauges at
+    /// scrape time; `moq` carries the SFU's (live origins + media traffic,
+    /// docs/arch/moq-sfu.md).
+    pub fn render(&self, world: &WorldGauges, moq: &MoqGauges) -> String {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let f = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64;
-        let mut out = String::with_capacity(2048);
+        let mut out = String::with_capacity(4096);
         fn metric(out: &mut String, kind: &str, name: &str, help: &str, value: f64) {
             out.push_str(&format!(
                 "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
@@ -172,21 +201,40 @@ impl Metrics {
             "gauge",
             "campfire_users",
             "Users currently in all rooms.",
-            users as f64,
+            world.users as f64,
         );
         metric(
             &mut out,
             "gauge",
             "campfire_rooms",
             "Rooms currently occupied.",
-            rooms as f64,
+            world.rooms as f64,
         );
+        // Per-room breakdown: the map is the unit of scale-out later, so
+        // operators watch it by room, not in aggregate. (HELP/TYPE repeat
+        // per line because the labelled series is emitted per room.)
+        for (id, n) in &world.room_users {
+            out.push_str("# HELP campfire_users_by_room Users in a single room.\n");
+            out.push_str("# TYPE campfire_users_by_room gauge\n");
+            out.push_str(&format!(
+                "campfire_users_by_room{{room=\"{}\"}} {}\n",
+                id.replace('"', "\\\""),
+                n
+            ));
+        }
         metric(
             &mut out,
             "gauge",
             "campfire_calls",
-            "Rooms with an active bubble (docs/arch/protocol.md).",
-            calls as f64,
+            "Rooms with an active call (docs/arch/protocol.md).",
+            world.calls as f64,
+        );
+        metric(
+            &mut out,
+            "gauge",
+            "campfire_call_participants",
+            "Seats filled across the active calls.",
+            world.call_participants as f64,
         );
         metric(
             &mut out,
@@ -223,20 +271,29 @@ impl Metrics {
             "Requests rejected by rate limiters.",
             f(&self.inner.rate_limit_hits),
         );
-        metric(
-            &mut out,
-            "counter",
-            "campfire_tick_seconds_total",
-            "Time spent in the world tick loop.",
-            f(&self.inner.tick_micros) / 1e6,
-        );
-        metric(
-            &mut out,
-            "counter",
-            "campfire_ticks_total",
-            "World ticks executed.",
-            f(&self.inner.ticks),
-        );
+        // Tick-duration histogram (p99 via histogram_quantile). The bucket
+        // counts are cumulative (a 15 ms tick lands in the 100 ms, 500 ms
+        // and 1 s buckets), as Prometheus requires; the +Inf bucket is the
+        // tick count itself.
+        let ticks = g(&self.inner.ticks);
+        out.push_str("# HELP campfire_tick_seconds World tick duration.\n");
+        out.push_str("# TYPE campfire_tick_seconds histogram\n");
+        for (i, edge) in TICK_BUCKETS_US.iter().enumerate() {
+            out.push_str(&format!(
+                "campfire_tick_seconds_bucket{{le=\"{}\"}} {}\n",
+                format_secs(*edge),
+                g(&self.inner.tick_bucket[i])
+            ));
+        }
+        out.push_str(&format!(
+            "campfire_tick_seconds_bucket{{le=\"+Inf\"}} {}\n",
+            ticks
+        ));
+        out.push_str(&format!(
+            "campfire_tick_seconds_sum {}\n",
+            f(&self.inner.tick_micros) / 1e6
+        ));
+        out.push_str(&format!("campfire_tick_seconds_count {}\n", ticks));
         metric(
             &mut out,
             "gauge",
@@ -297,6 +354,15 @@ impl Metrics {
     }
 }
 
+/// A histogram bucket edge in seconds, in the shortest form (0.001, 0.01,
+/// 0.1, 0.5, 1).
+fn format_secs(micros: u64) -> String {
+    format!("{:.3}", micros as f64 / 1e6)
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +376,7 @@ mod tests {
         m.datagram_out(1200);
         m.rate_limit_hit();
         m.tick(15_000);
+        m.tick(500);
         m.moq_session_open();
         m.moq_session_reject();
         let moq = MoqGauges {
@@ -319,15 +386,36 @@ mod tests {
             objects_out: 84,
             bytes_out: 9_000,
         };
-        let text = m.render((7, 2, 1), &moq);
+        let text = m.render(
+            &WorldGauges {
+                users: 7,
+                rooms: 2,
+                calls: 1,
+                call_participants: 3,
+                room_users: vec![("office".into(), 5), ("plaza".into(), 2)],
+            },
+            &moq,
+        );
         assert!(text.contains("campfire_users 7"));
         assert!(text.contains("campfire_rooms 2"));
         assert!(text.contains("campfire_calls 1"));
+        assert!(text.contains("campfire_call_participants 3"));
+        assert!(text.contains("campfire_users_by_room{room=\"office\"} 5"));
+        assert!(text.contains("campfire_users_by_room{room=\"plaza\"} 2"));
         assert!(text.contains("campfire_datagrams_in_total 1"));
         assert!(text.contains("campfire_datagrams_out_bytes_total 1200"));
         assert!(text.contains("campfire_rate_limit_hits_total 1"));
-        assert!(text.contains("campfire_tick_seconds_total 0.015"));
-        assert!(text.contains("campfire_ticks_total 1"));
+        // Tick histogram: the 15 ms tick lands in the 100/500 ms/1 s
+        // buckets, the 0.5 ms tick in all of them (cumulative, as
+        // Prometheus requires), and +Inf counts both.
+        assert!(text.contains("campfire_tick_seconds_bucket{le=\"0.001\"} 1"));
+        assert!(text.contains("campfire_tick_seconds_bucket{le=\"0.01\"} 1"));
+        assert!(text.contains("campfire_tick_seconds_bucket{le=\"0.1\"} 2"));
+        assert!(text.contains("campfire_tick_seconds_bucket{le=\"0.5\"} 2"));
+        assert!(text.contains("campfire_tick_seconds_bucket{le=\"1\"} 2"));
+        assert!(text.contains("campfire_tick_seconds_bucket{le=\"+Inf\"} 2"));
+        assert!(text.contains("campfire_tick_seconds_sum 0.0155"));
+        assert!(text.contains("campfire_tick_seconds_count 2"));
         assert!(text.contains("campfire_moq_sessions 1"));
         assert!(text.contains("campfire_moq_sessions_total 1"));
         assert!(text.contains("campfire_moq_sessions_rejected_total 1"));
@@ -338,7 +426,7 @@ mod tests {
         // Counters go down too (gauges, not monotonic):
         m.conn_close();
         assert!(
-            m.render((0, 0, 0), &MoqGauges::default())
+            m.render(&WorldGauges::default(), &MoqGauges::default())
                 .contains("campfire_connections 0")
         );
     }
