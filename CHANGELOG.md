@@ -4,6 +4,52 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.29] — 2026-11-30
+
+The invisible-swap release: switching camera or microphone mid-call no
+longer tears the call down — the uplink pipeline is re-pointed live,
+the published geometry stays fixed for the whole call, and a device
+that cannot be opened is refused with a toast instead of silently
+broadcasting the default one.
+
+### Fixed
+
+- Mid-call camera and mic switches no longer abort the conversation
+  ("stream has been aborted by remote server" on the far side). The
+  publish pipeline's capture source is re-pointed live — a Signal swap
+  re-runs only the capture, and the broadcast's rendition and its net
+  track keep their identity, so receivers' subscriptions never abort;
+  the swap lands before the old device's tracks are stopped, and the
+  `@moq/publish` capture no longer clears its outputs when a source is
+  swapped (only when one is removed — a library patch in
+  `third_party/moq-publish/patch.mjs`).
+- The published video keeps one fixed geometry for the whole call: the
+  join camera's size sets it, and every later camera's frames are
+  letterboxed onto it through an offscreen-canvas scaler. Each frame is
+  drawn through the canvas (no copy fast path), so the encoder's input
+  format stays constant across devices — a swap that changed the coded
+  size or the pixel format used to make the encoder re-probe and change
+  the catalog description, which aborted the far side's decoder
+  pipeline. Audio capture pins 48 kHz mono for the same reason.
+- Picking a camera or mic that the browser cannot open no longer
+  silently falls back to the default device. The mid-call acquisition
+  asks for the concrete device with an `exact` id (the `default` alias
+  stays `ideal`), sizes are `ideal`-only so devices without small modes
+  (phone cameras over ADB-UVC) can still open, and a switch that lands
+  on a different device than the one picked is refused with a
+  "camera unavailable — kept the current one" toast. A stale id (the
+  device re-enumerated since the menu was built) is re-resolved by
+  label in a fresh `enumerateDevices` pass and retried under its new id.
+
+### Changed
+
+- The MoQ e2e suite asserts the new invariant: a synthetic
+  different-geometry camera swap (and the real-device no-op switches)
+  must keep the publisher's abort list empty and the far side's catalog
+  structurally unchanged (codec, coded size, description, framerate,
+  bitrate — live jitter/delay stats excluded), with delivery still
+  alive afterwards.
+
 ## [0.0.28] — 2026-11-30
 
 The raw-mic release: the custom noise-cancellation gate is gone — the
