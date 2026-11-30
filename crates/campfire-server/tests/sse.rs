@@ -213,3 +213,49 @@ async fn sse_fallback_join_and_chat_roundtrip() {
     .await;
     assert_eq!(status, 400, "bad room body: {body}");
 }
+
+/// The fallback path carries the WebTransport path's message cap
+/// (docs/ops/README.md): a burst of non-chat messages gets refused with
+/// `rate_limited` once the per-second budget is spent.
+#[tokio::test]
+async fn fallback_message_rate_limit() {
+    campfire_server::api::mark_start();
+    let (addr, root) = start_server().await;
+    let (mut _conn, mut send_req) = connect(addr, &root).await;
+
+    let (status, body) = post_json(
+        &mut send_req,
+        r#"{"type":"join","payload":{"room":"office","name":"alice"}}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "join body: {body}");
+    let va: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = va["token"].as_str().unwrap().to_owned();
+
+    // Hammer the relay with typing toggles (no SSE stream involved): the
+    // first messages go through, the burst is refused once the 50 msg/s
+    // budget is spent. 80 attempts guarantees a hit even if the 1 s window
+    // rolls mid-loop.
+    let mut allowed = 0usize;
+    let mut limited = 0usize;
+    for _ in 0..80 {
+        let (status, body) = post_json(
+            &mut send_req,
+            &format!(r#"{{"type":"msg","payload":{{"token":"{token}","msg":{{"t":"typing","on":true}}}}}}"#),
+        )
+        .await;
+        if body.contains("rate_limited") {
+            assert_eq!(status, 400, "refused burst body: {body}");
+            limited += 1;
+        } else {
+            assert_eq!(status, 200, "accepted burst body: {body}");
+            allowed += 1;
+        }
+    }
+    assert!(allowed >= 1, "the burst starts admitted");
+    assert!(limited >= 1, "the burst ends rate-limited");
+    assert!(
+        allowed <= 100,
+        "only the budget (plus window rollover) is admitted"
+    );
+}

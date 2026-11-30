@@ -56,9 +56,9 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// First message (join) must arrive within this window.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Per-session stream message limit (docs/ops/README.md).
-const MSGS_PER_SEC: usize = 50;
+pub(crate) const MSGS_PER_SEC: usize = 50;
 /// Per-session inbound byte limit (docs/ops/README.md).
-const BYTES_PER_SEC: usize = 256 * 1024;
+pub(crate) const BYTES_PER_SEC: usize = 256 * 1024;
 /// Per-session chat limit (docs/ops/README.md).
 const CHAT_PER_SEC: usize = 1;
 /// A chat line longer than this is refused (docs/ops/README.md).

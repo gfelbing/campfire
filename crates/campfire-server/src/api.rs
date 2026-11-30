@@ -501,6 +501,10 @@ pub struct FallbackSession {
     session_id: u64,
     /// 1 chat/s, like the WebTransport path.
     chat: Mutex<RateLimit>,
+    /// Stream message/byte caps, like the WebTransport path
+    /// (realtime.rs `MSGS_PER_SEC` / `BYTES_PER_SEC`).
+    msgs: Mutex<RateLimit>,
+    bytes: Mutex<RateLimit>,
     /// The outbound receiver, taken exactly once by the /rt/sse stream.
     /// Bounded like every other session queue (see realtime.rs MSG_QUEUE):
     /// the world's senders try_send and drop on full, so a client that
@@ -618,6 +622,8 @@ async fn fallback_event(
                     user_id: user_id.clone(),
                     session_id,
                     chat: Mutex::new(RateLimit::new()),
+                    msgs: Mutex::new(RateLimit::new()),
+                    bytes: Mutex::new(RateLimit::new()),
                     rx: Mutex::new(Some(rx)),
                 },
             );
@@ -651,33 +657,43 @@ async fn fallback_event(
             // user id, never the token (S1). Copy the session's fields out
             // under the map lock and drop the lock before any world call:
             // `Leave` re-locks the map to remove this entry, and the mutex
-            // is not reentrant.
-            let (room, name, user_id, session_id, chat_allowed) = {
+            // is not reentrant. The session's limiters live in the map entry,
+            // so the rate checks run in the same scope: the fallback path
+            // gets the WebTransport path's message/byte caps plus its own
+            // 1 chat/s (docs/ops/README.md).
+            let (room, name, user_id, session_id, rate_limited) = {
                 let guard = state.fallback.lock().unwrap();
                 let session = guard
                     .get(&token)
                     .ok_or_else(|| err(ErrorCode::BadMessage))?;
-                // Rate-limit chat here, while the session's limiter is still
-                // reachable (it lives in the map entry).
-                let chat_allowed = match &msg {
-                    ClientMsg::Chat { text, .. } => {
-                        if text.chars().count() > MAX_CHAT_CHARS {
-                            return Err(err(ErrorCode::ChatTooLong));
-                        }
-                        let mut chat = session.chat.lock().unwrap();
-                        chat.allow(1, 1)
+                let mut rate_limited = !session
+                    .msgs
+                    .lock()
+                    .unwrap()
+                    .allow(1, crate::realtime::MSGS_PER_SEC);
+                if !rate_limited {
+                    let bytes = serde_json::to_vec(&msg).map(|v| v.len()).unwrap_or(0);
+                    rate_limited = !session
+                        .bytes
+                        .lock()
+                        .unwrap()
+                        .allow(bytes, crate::realtime::BYTES_PER_SEC);
+                }
+                if !rate_limited && let ClientMsg::Chat { text, .. } = &msg {
+                    if text.chars().count() > MAX_CHAT_CHARS {
+                        return Err(err(ErrorCode::ChatTooLong));
                     }
-                    _ => true,
-                };
+                    rate_limited = !session.chat.lock().unwrap().allow(1, 1);
+                }
                 (
                     session.room.clone(),
                     session.name.clone(),
                     session.user_id.clone(),
                     session.session_id,
-                    chat_allowed,
+                    rate_limited,
                 )
             };
-            if !chat_allowed {
+            if rate_limited {
                 state.metrics.rate_limit_hit();
                 return Err(err(ErrorCode::RateLimited));
             }
