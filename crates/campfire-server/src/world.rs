@@ -22,7 +22,10 @@ use rand::Rng as _;
 /// Maximum chat lines kept per room (docs/arch/protocol.md).
 const CHAT_HISTORY: usize = 100;
 /// Users per room (docs/ops/README.md).
-const ROOM_CAP: usize = 2048;
+pub const DEFAULT_ROOM_CAP: usize = 100;
+/// Maximum participants per call (docs/ops/README.md): over-cap bystanders
+/// stay out and are re-admitted when a slot frees.
+pub const DEFAULT_CALL_CAP: usize = 10;
 /// Server tick: one movement batch per room every 50 ms (docs/arch/protocol.md).
 pub const TICK: Duration = Duration::from_millis(50);
 /// How long a disconnected user keeps their identity (docs/arch/protocol.md reconnect):
@@ -151,6 +154,10 @@ pub struct World {
     session_counter: Arc<AtomicU64>,
     /// How long a disconnected user keeps their identity (docs/arch/protocol.md).
     reconnect_window: Duration,
+    /// Maximum participants per call (docs/ops/README.md).
+    call_cap: usize,
+    /// Users per room (docs/ops/README.md).
+    room_cap: usize,
     /// Explicit leaves per (room, token), for the reload re-join (README
     /// §5): [`World::leave`] removes the avatar at once but parks the
     /// identity here until the reconnect window elapses.
@@ -228,6 +235,8 @@ impl World {
             rooms: Arc::default(),
             session_counter: Arc::new(AtomicU64::new(0)),
             reconnect_window: RECONNECT_WINDOW,
+            call_cap: DEFAULT_CALL_CAP,
+            room_cap: DEFAULT_ROOM_CAP,
             left: Arc::default(),
             call_counter: Arc::new(AtomicU64::new(0)),
             tickets: Arc::new(crate::moq::tickets::TicketRegistry::new()),
@@ -243,6 +252,18 @@ impl World {
     /// Override the reconnect window (tests use a short one).
     pub fn with_reconnect_window(mut self, window: Duration) -> Self {
         self.reconnect_window = window;
+        self
+    }
+
+    /// Override the call participant cap (tests use a small one).
+    pub fn with_call_cap(mut self, cap: usize) -> Self {
+        self.call_cap = cap;
+        self
+    }
+
+    /// Override the per-room user cap (tests use a small one).
+    pub fn with_room_cap(mut self, cap: usize) -> Self {
+        self.room_cap = cap;
         self
     }
 
@@ -485,7 +506,7 @@ impl World {
             return Ok(joined);
         }
 
-        if room_entry.users.len() >= ROOM_CAP {
+        if room_entry.users.len() >= self.room_cap {
             return Err(JoinError::RoomFull);
         }
         let id = self.next_user_id();
@@ -1309,6 +1330,9 @@ fn create_zone_call(
             }
             let mut inside = inside;
             inside.sort();
+            // The cap admits the earliest (id-sorted) occupants; the rest
+            // stay bystanders inside the zone (docs/ops/README.md).
+            inside.truncate(world.call_cap);
             let call = call::Call::new(
                 world.next_call_id(),
                 entry
@@ -1396,6 +1420,12 @@ fn create_proximity_call(
 fn bubble_joins(world: &World, room: &str, entry: &mut Room, map: Option<&campfire_maps::MapData>) {
     'calls: for ci in 0..entry.calls.len() {
         let call = &entry.calls[ci];
+        // A call at the participant cap takes no more joiners;
+        // over-cap bystanders are re-admitted when a slot frees
+        // (docs/ops/README.md).
+        if call.participants.len() >= world.call_cap {
+            continue;
+        }
         let rect = zone_rect(map, &call.zone);
         // One centroid per call per tick, not one per candidate (each
         // computation walks the whole room's user map); the distance to it
@@ -1703,6 +1733,117 @@ mod tests {
                 other => panic!("expected call_leave, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn zone_call_respects_the_call_cap() {
+        // Cap 2: four occupants in the zone admit only two; the rest stay
+        // bystanders until a slot frees. The four sit at the zone's corners
+        // (pairwise ≥ 2 tiles apart) so no proximity bubble can form
+        // between the bystanders while the test runs.
+        let world = World::new(zone_maps()).with_call_cap(2);
+        let mut a = join_user(&world, "zonetest", "alice");
+        let mut b = join_user(&world, "zonetest", "bob");
+        let mut c = join_user(&world, "zonetest", "carol");
+        let mut d = join_user(&world, "zonetest", "dave");
+        for (u, x, y) in [
+            (&a, 2.5, 2.5),
+            (&b, 4.5, 4.5),
+            (&c, 2.5, 4.5),
+            (&d, 4.5, 2.5),
+        ] {
+            place(&world, "zonetest", &u.id, x, y);
+        }
+        world.tick();
+        // Exactly two are admitted, despite four occupants in the zone.
+        let roster = expect_start(&mut a);
+        assert_eq!(roster.len(), 2, "cap of 2 admits two of four");
+        let admitted: Vec<String> = roster.iter().map(|pb| pb.id.clone()).collect();
+        let bystander = [a.id.clone(), b.id.clone(), c.id.clone(), d.id.clone()]
+            .into_iter()
+            .find(|id| !admitted.contains(id))
+            .unwrap();
+        // A slot frees: an admitted participant walks out, and a bystander
+        // is re-admitted (the room hears the leave, then a roster with the
+        // bystander in it).
+        let leaver = admitted[0].clone();
+        place(&world, "zonetest", &leaver, 7.5, 7.5);
+        world.tick();
+        let mut heard_readmit = false;
+        for u in [&mut a, &mut b, &mut c, &mut d] {
+            if u.id == leaver {
+                continue;
+            }
+            for _ in 0..20 {
+                match u.rx.try_recv() {
+                    Ok(ServerMsg::CallStart { participants, .. }) => {
+                        if participants
+                            .iter()
+                            .any(|pb| pb.id.as_str() == bystander.as_str())
+                        {
+                            heard_readmit = true;
+                            break;
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+            if heard_readmit {
+                break;
+            }
+        }
+        assert!(heard_readmit, "bystander re-admitted after a slot freed");
+    }
+
+    #[test]
+    fn proximity_bubble_respects_the_call_cap() {
+        // Cap 2: three clustered users form a bubble of two; the third stays
+        // a bystander even though it is within the bubble radius.
+        let world = World::new(test_maps()).with_call_cap(2);
+        let mut a = join_user(&world, "office", "alice");
+        let b = join_user(&world, "office", "bob");
+        let mut c = join_user(&world, "office", "carol");
+        place(&world, "office", &a.id, 10.5, 10.5);
+        place(&world, "office", &b.id, 10.7, 10.5);
+        place(&world, "office", &c.id, 10.9, 10.5);
+        world.tick();
+        let pa = expect_start(&mut a);
+        assert_eq!(pa.len(), 2, "bubble forms with two");
+        // A few more ticks: the third never joins (it is within radius of
+        // the centroid but the call is at its cap).
+        for _ in 0..5 {
+            world.tick();
+        }
+        // The bystander's latest roster still shows two participants.
+        let roster = expect_start(&mut c);
+        assert_eq!(roster.len(), 2, "c stays a bystander at the cap");
+        assert!(
+            !roster.iter().any(|pb| pb.id == c.id),
+            "c is not in the bubble"
+        );
+    }
+
+    #[test]
+    fn room_cap_rejects_the_join() {
+        let world = World::new(test_maps()).with_room_cap(2);
+        let _a = join_user(&world, "office", "alice");
+        let _b = join_user(&world, "office", "bob");
+        let (tx, _) = channel();
+        let (dtx, _) = datagram_channel();
+        let err = world
+            .join(
+                "office",
+                "carol",
+                None,
+                None,
+                campfire_protocol::Status::Online,
+                world.next_session_id(),
+                tx,
+                dtx,
+            )
+            .unwrap_err();
+        assert_eq!(err, JoinError::RoomFull, "third join at cap 2 is refused");
     }
 
     #[test]

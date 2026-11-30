@@ -76,6 +76,8 @@ HTTP/3 and the WebTransport session): [`../arch/decisions.md`](../arch/decisions
 | `--listen` | `127.0.0.1:8443` | UDP bind address for the QUIC/HTTP/3 socket |
 | `--cert` / `--key` | — | TLS certificate chain / private key (PEM: PKCS#8, PKCS#1 or SEC1) |
 | `--maps-dir` | `maps` | maps directory, scanned recursively at startup |
+| `--room-cap` | `100` | max users per map (room); later joins get `room_full` |
+| `--call-cap` | `10` | max participants per call; over-cap bystanders wait for a slot |
 | `--static-dir` | — | serve the web client from disk instead of the embedded build (dev loop) |
 | `--external` | = `--listen` | externally visible address for the `Alt-Svc` bootstrap |
 | `--quic-idle-timeout` | `300` | QUIC idle timeout, seconds |
@@ -122,7 +124,8 @@ Disabled by default — identity-free by default
 
 TLS 1.3 only, `h3`-only ALPN on UDP. Per-session limits: movement 30/s,
 chat 1/s, stream messages 50/s, inbound 256 KB/s, datagram ≤ 1200 B, name
-≤ 24 chars, room cap 2048. The server is authoritative for movement,
+≤ 24 chars, room cap 100 (`--room-cap`), call cap 10 (`--call-cap`). The
+server is authoritative for movement,
 membership and call state. No persistence, no accounts by default,
 identity-free logs (random user ids).
 

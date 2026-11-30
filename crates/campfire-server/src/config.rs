@@ -38,6 +38,24 @@ pub struct Config {
     #[arg(long, default_value = "maps")]
     pub maps_dir: PathBuf,
 
+    /// Maximum users per map (room); later joins get `room_full`
+    /// (docs/ops/README.md).
+    #[arg(
+        long,
+        default_value_t = crate::world::DEFAULT_ROOM_CAP,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
+    pub room_cap: usize,
+
+    /// Maximum participants per call: over-cap bystanders stay out and are
+    /// re-admitted when a slot frees (docs/ops/README.md).
+    #[arg(
+        long,
+        default_value_t = crate::world::DEFAULT_CALL_CAP,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(2..)
+    )]
+    pub call_cap: usize,
+
     /// Emit structured JSON logs (one object per line) instead of the
     /// human-readable default — for log shippers (docs/ops/README.md).
     #[arg(long)]

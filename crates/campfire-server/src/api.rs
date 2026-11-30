@@ -96,8 +96,11 @@ impl AppState {
     ) -> Self {
         // The SFU is built next to the world and shares its ticket store;
         // the world's call-end hook reaps the SFU's per-call media origins
-        // (docs/arch/moq-sfu.md).
-        let world = World::new(campfire_maps::Maps::load(&cfg.maps_dir));
+        // (docs/arch/moq-sfu.md). The per-room and per-call caps come from
+        // the CLI (docs/ops/README.md).
+        let world = World::new(campfire_maps::Maps::load(&cfg.maps_dir))
+            .with_room_cap(cfg.room_cap)
+            .with_call_cap(cfg.call_cap);
         let moq = crate::moq::MoqSfu::new(world.clone(), metrics.clone());
         let world = world.on_call_end(moq.call_end_hook());
         Self {

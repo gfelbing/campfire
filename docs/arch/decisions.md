@@ -58,7 +58,8 @@ The server owns movement, membership and call state:
 - Call membership (proximity bubbles + zone calls) is computed by the server
   in the 50 ms tick; clients only render what the server broadcasts.
 - Limits are enforced per session (movement 30/s, chat 1/s, stream messages
-  50/s, inbound 256 KB/s, datagram ≤ 1200 B, name ≤ 24 chars, room cap 2048).
+  50/s, inbound 256 KB/s, datagram ≤ 1200 B, name ≤ 24 chars, room cap 100,
+  call cap 10 — both caps flag-configurable, `--room-cap` / `--call-cap`).
 
 ## Identity-free by default
 

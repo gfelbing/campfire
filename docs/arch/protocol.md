@@ -75,7 +75,11 @@ server in the 50 ms tick.
   window; their stale position is excluded from the centroid. A member who
   re-enters via their token gets a 2 s re-entry grace before the radius check
   applies again, so call membership survives the reload.
-- **Limits**: voice-only degradation at 9+ participants (UI-enforced);
+- **Limits**: the server caps each room at `--room-cap` users (default 100;
+  later joins get `room_full`) and each call at `--call-cap` participants
+  (default 10): over-cap users stay bystanders and are re-admitted when a
+  slot frees (the one-join-per-tick rule already trickle-paces it).
+  Voice-only degradation at 9+ participants is UI-enforced;
   `call_mute`/`call_screen` are presence only, the media track catalog follows
   the MoQ session ([`moq-sfu.md`](moq-sfu.md)).
 
