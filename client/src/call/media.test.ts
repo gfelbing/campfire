@@ -23,30 +23,35 @@ describe("media prefs persistence", () => {
     vi.unstubAllGlobals();
   });
 
-  it("defaults to the OS devices with noise suppression on", () => {
-    expect(loadMediaPrefs()).toEqual({ noiseSuppression: true });
+  it("defaults to the OS devices", () => {
+    expect(loadMediaPrefs()).toEqual({});
   });
 
   it("round-trips the selections", () => {
-    const p: MediaPrefs = { cameraId: "cam-1", micId: "mic-1", noiseSuppression: false };
+    const p: MediaPrefs = { cameraId: "cam-1", micId: "mic-1" };
     saveMediaPrefs(p);
     expect(loadMediaPrefs()).toEqual(p);
   });
 
   it("falls back to defaults on garbage", () => {
     store["campfire.media"] = "{{{not json";
-    expect(loadMediaPrefs()).toEqual({ noiseSuppression: true });
+    expect(loadMediaPrefs()).toEqual({});
   });
 
   it("falls back to defaults on schema drift", () => {
-    store["campfire.media"] = JSON.stringify({ cameraId: 42, noiseSuppression: "yes" });
+    store["campfire.media"] = JSON.stringify({ cameraId: 42, micId: 7 });
     const p = loadMediaPrefs();
     expect(p.cameraId).toBeUndefined();
-    expect(p.noiseSuppression).toBe(true);
+    expect(p.micId).toBeUndefined();
+  });
+
+  it("ignores keys from older schemas", () => {
+    store["campfire.media"] = JSON.stringify({ micId: "mic-2", noiseSuppression: false });
+    expect(loadMediaPrefs()).toEqual({ micId: "mic-2" });
   });
 
   it("persists across reloads (the same storage)", () => {
-    saveMediaPrefs({ micId: "mic-2", noiseSuppression: true });
+    saveMediaPrefs({ micId: "mic-2" });
     expect(loadMediaPrefs().micId).toBe("mic-2");
   });
 });

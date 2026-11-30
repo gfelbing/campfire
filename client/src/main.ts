@@ -474,7 +474,6 @@ async function main(): Promise<void> {
     onListMediaDevices: () => manager.listMediaDevices(),
     onSelectMic: (id) => void manager.selectMic(id),
     onSelectCamera: (id) => void manager.selectCamera(id),
-    onNoiseSuppression: (on) => void manager.setNoiseSuppression(on),
   });
   header.setMute(true, true);
 

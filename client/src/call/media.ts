@@ -14,11 +14,6 @@ export interface MediaPrefs {
   cameraId?: string;
   /** Chosen microphone `deviceId`, or `undefined` for the OS default. */
   micId?: string;
-  /** The campfire noise gate on the uplink. Default: on. The browser's
-   *  own `noiseSuppression` stays at its default either way — toggling
-   *  this off must not disable the browser's processing, it only
-   *  bypasses the gate. */
-  noiseSuppression: boolean;
 }
 
 const STORAGE_KEY = "campfire.media";
@@ -28,15 +23,14 @@ const STORAGE_KEY = "campfire.media";
 export function loadMediaPrefs(): MediaPrefs {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { noiseSuppression: true };
+    if (!raw) return {};
     const p = JSON.parse(raw) as Partial<MediaPrefs>;
     return {
       cameraId: typeof p.cameraId === "string" ? p.cameraId : undefined,
       micId: typeof p.micId === "string" ? p.micId : undefined,
-      noiseSuppression: p.noiseSuppression !== false,
     };
   } catch {
-    return { noiseSuppression: true };
+    return {};
   }
 }
 
@@ -57,10 +51,8 @@ export function saveMediaPrefs(prefs: MediaPrefs): void {
  * uplink stays within budget.
  */
 export async function getLocalMedia(prefs: MediaPrefs): Promise<MediaStream> {
-  // The audio constraints leave `noiseSuppression` unset: the browser
-  // keeps its own default processing. The toggleable stage is the
-  // campfire gate (call/denoiser.ts) — flipping it must not reach into
-  // the browser's APM, and a stored `false` must not either.
+  // Audio processing is the browser's stock APM (`echoCancellation`,
+  // `noiseSuppression`, `autoGainControl` all ride their defaults).
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
       echoCancellation: true,

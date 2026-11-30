@@ -16,7 +16,6 @@
 import type { UserBrief } from "../net/types";
 import { MoqCall, type DownlinkStatus, type DownlinkView } from "./moq";
 import { getLocalMedia, getScreenMedia, loadMediaPrefs, saveMediaPrefs, type MediaPrefs } from "./media";
-import { Denoiser } from "./denoiser";
 
 /** Participant count at which the call degrades to voice-only (docs/ops/maps.md:
  *  "9+"; the done-when's "engages at 10" is satisfied, the 📷 button
@@ -122,24 +121,20 @@ export class CallManager {
   private presence = new Map<string, { audio: boolean; video: boolean; screen: boolean }>();
   /** Our screen share (when `screenOn`). */
   private screenStream: MediaStream | null = null;
-  /** The persisted media preferences (device selection + noise
-   *  suppression; the topbar dropdowns). */
+  /** The persisted media preferences (device selection; the topbar
+   *  dropdowns). */
   private mediaPrefs = loadMediaPrefs();
   /** `sz` (README roadmap "Map enhancements"): peers inside a silentZone. */
   private silent = new Set<string>();
   /** The call roster including ourselves (from `call_start`/`call_join`). */
   private roster: UserBrief[] = [];
   private localStream: MediaStream | null = null;
-  /** The raw mic track (before the noise-gate chain): mute toggles and
-   *  `getSettings().deviceId` read this — the processed track the
-   *  publisher sees reports no device and ignores `enabled`. */
+  /** The mic track as published (the raw capture): mute toggles and
+   *  `getSettings().deviceId` read it. */
   private micRaw: MediaStreamTrack | null = null;
-  /** The uplink noise-gate chain (null: the gate could not load — the
-   *  raw track rides straight through). */
-  private denoiser: Denoiser | null = null;
-  /** One mic graph per call, shared by the gate and the raw-mic level tap.
-   *  Reusing it across device changes avoids device-graph clicks and
-   *  camera-only stream updates never rebuild it. */
+  /** One mic graph per call, backing the raw-mic level tap. Reusing it
+   *  across device changes avoids device-graph clicks and camera-only
+   *  stream updates never rebuild it. */
   private micContext: AudioContext | null = null;
   private micMeterSource: MediaStreamAudioSourceNode | null = null;
   private micMeter: AnalyserNode | null = null;
@@ -240,9 +235,7 @@ export class CallManager {
     // Disable the local track: the uplink encodes silence and the PiP
     // reflects it too. No stream yet (the top-bar button outside a call):
     // acquireMedia applies the preference when a call starts. Mute rides
-    // the RAW mic track — the processed track (an AudioContext
-    // destination) ignores `enabled`, the raw capture goes silent, and
-    // the gate sees silence end to end.
+    // the mic track's `enabled` — the capture goes silent end to end.
     if (this.micRaw) this.micRaw.enabled = this.audioOn;
     if (this.phase.p === "in-call") this.send.sendCallMute(this.audioOn, this.videoOn);
     this.hooks.onLocalMute(this.audioOn, this.videoOn);
@@ -453,10 +446,9 @@ export class CallManager {
 
   // --- internals ------------------------------------------------------------
 
-  /** Tap the RAW mic for the local speaking pulse. The analyser lives in
-   *  the same context as the denoiser: no second capture graph, no output
-   *  connection, and mute still reads as silence because it disables the
-   *  raw track. Reconnect only when the mic itself changes. */
+  /** Tap the raw mic for the local speaking pulse. The analyser has no
+   *  output connection, and mute still reads as silence because it
+   *  disables the track. Reconnect only when the mic itself changes. */
   private wireMicMeter(raw: MediaStreamTrack): void {
     let ctx = this.micContext;
     if (!ctx) {
@@ -485,8 +477,7 @@ export class CallManager {
     }, 100);
   }
 
-  /** Stop the level tap; the shared context is closed separately after
-   *  the denoiser has disconnected. */
+  /** Stop the level tap and close the mic graph. */
   private stopMicMeter(): void {
     if (this.localLevelTimer !== null) {
       window.clearInterval(this.localLevelTimer);
@@ -515,29 +506,14 @@ export class CallManager {
       this.hooks.onLog(`cannot access microphone/camera: ${String(err)}`);
       return null;
     }
-    // The noise-gate chain: the processed track replaces the raw one in
-    // the stream the UI and the publish pipeline see. The raw track is
-    // kept apart — mute (`enabled`) and the device-id settings read it,
-    // and the publish encoder would otherwise see a stereo destination
-    // track with no device id.
+    // The mic: kept apart as `micRaw` so mute (`enabled`) and the
+    // device-id settings read the published track directly.
     const [raw] = stream.getAudioTracks();
-    const [video] = stream.getVideoTracks();
-    let processed: MediaStreamTrack | null = null;
     if (raw) {
       this.micRaw = raw;
       this.wireMicMeter(raw);
-      this.denoiser?.stop();
-      this.denoiser = await Denoiser.create(
-        raw,
-        this.mediaPrefs.noiseSuppression,
-        (t) => this.hooks.onLog(t),
-        this.micContext ?? undefined,
-      );
-      processed = this.denoiser?.track ?? null;
     }
-    this.localStream = processed
-      ? new MediaStream([...(video ? [video] : []), processed])
-      : stream;
+    this.localStream = stream;
     // A stored device id is an `ideal` constraint: a vanished device
     // falls back to the OS default. Clear the stale id so the dropdown
     // does not keep advertising it.
@@ -574,7 +550,6 @@ export class CallManager {
     cams: MediaDeviceInfo[];
     micId?: string;
     camId?: string;
-    noise: boolean;
   }> {
     const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
     return {
@@ -582,7 +557,6 @@ export class CallManager {
       cams: devices.filter((d) => d.kind === "videoinput"),
       micId: this.currentMicId(),
       camId: this.currentCamId(),
-      noise: this.mediaPrefs.noiseSuppression,
     };
   }
 
@@ -590,8 +564,6 @@ export class CallManager {
    *  track honored it, else the track's actual device (the OS default
    *  the menu should then mark). */
   private currentMicId(): string | undefined {
-    // The RAW track: the processed (AudioContext destination) track
-    // reports no device id.
     return this.micRaw?.getSettings().deviceId ?? this.mediaPrefs.micId;
   }
 
@@ -609,26 +581,19 @@ export class CallManager {
     if (!track) return;
     this.mediaPrefs.micId = deviceId;
     saveMediaPrefs(this.mediaPrefs);
-    // Re-wrap the fresh raw track in the gate chain and swap the
-    // processed track into the stream the publisher sees. The shared mic
-    // context survives; only its source nodes are replaced.
+    // Swap the fresh mic track into the stream and the publish pipeline
+    // (the encoder rebuilds on the same broadcast — receivers' stall
+    // watchdog re-subscribes). The shared mic graph survives; only its
+    // source node is replaced.
     this.wireMicMeter(track);
-    this.denoiser?.stop();
-    this.denoiser = await Denoiser.create(
-      track,
-      this.mediaPrefs.noiseSuppression,
-      (t) => this.hooks.onLog(t),
-      this.micContext ?? undefined,
-    );
-    const processed = this.denoiser?.track ?? track;
     this.micRaw = track;
     const [old] = this.localStream?.getAudioTracks() ?? [];
     for (const t of this.localStream?.getAudioTracks() ?? []) t.stop();
     this.localStream?.removeTrack(old);
-    this.localStream?.addTrack(processed);
+    this.localStream?.addTrack(track);
     track.enabled = this.audioOn;
     this.hooks.onLocalStream(this.localStream!);
-    this.moq?.swapAudio(processed);
+    this.moq?.swapAudio(track);
     this.hooks.onLog(`microphone switched: ${track.label || deviceId}`);
   }
 
@@ -678,20 +643,6 @@ export class CallManager {
       this.hooks.onLog(`cannot switch ${kind}: ${String(err)}`);
       return null;
     }
-  }
-
-  /** Toggle browser-side noise suppression on the live mic track
-   *  (`applyConstraints`: Chrome reconfigures the audio processing on a
-   *  running track). Persisted; a fresh acquisition picks it up. */
-  async setNoiseSuppression(on: boolean): Promise<void> {
-    this.mediaPrefs.noiseSuppression = on;
-    saveMediaPrefs(this.mediaPrefs);
-    // The toggle drives the campfire gate only. The browser's own
-    // `noiseSuppression` is left at its default either way — turning the
-    // gate off must keep the browser default, not strip the mic of its
-    // processing (the browser's APM is the better stage for most mics;
-    // the gate is the loud fan / steady hum specialist).
-    this.denoiser?.setEnabled(on);
   }
 
   /** The current preferences snapshot (the dropdown menus' state). */
@@ -889,10 +840,8 @@ export class CallManager {
     this.roster = [];
     this.localStream?.getTracks().forEach((t) => t.stop());
     this.localStream = null;
-    // The gate chain rides the raw track's lifetime; stopping both
-    // releases the device and the AudioContext.
-    this.denoiser?.stop();
-    this.denoiser = null;
+    // Stopping the mic track releases the device; closing the graph
+    // releases its AudioContext.
     this.stopMicMeter();
     if (this.micContext) void this.micContext.close().catch(() => {});
     this.micContext = null;

@@ -479,9 +479,8 @@ body {
   position: relative;
 }
 
-/* Media dropdowns (device selection + noise suppression): the same
-   anchored-popover shape as the status menu, wrapped around the mic and
-   camera toggles. */
+/* Media dropdowns (device selection): the same anchored-popover shape
+   as the status menu, wrapped around the mic and camera toggles. */
 .media-drop {
   position: relative;
   display: flex;
@@ -517,12 +516,6 @@ body {
   width: 1rem;
   text-align: center;
   color: var(--accent);
-}
-
-.media-menu .media-sep {
-  height: 1px;
-  background: var(--line);
-  margin: 0.2rem 0.3rem;
 }
 
 .status-drop .status-menu {

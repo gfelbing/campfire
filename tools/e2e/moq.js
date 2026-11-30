@@ -1228,11 +1228,10 @@ async function assertDownlinkLive(page, label, timeoutMs) {
     await waitUntil(async () => !(await tileBadge(pageA, NAME_B, ".tile-cam")), "A's tile camera back");
     console.log("   badges follow presence; video delivery follows the catalog");
 
-    console.log("8b. media controls (dropdowns: enumerate, noise toggle, no-op switch)…");
+    console.log("8b. media controls (dropdowns: enumerate, no-op switch)…");
     // Headless has exactly one fake device per kind, so the menus list
     // one entry each; what the harness can assert:
     // - enumerateDevices populated (labels exist post-permission),
-    // - the noise-suppression row toggles the live track's setting,
     // - picking the (only) device is a no-op that keeps audio flowing.
     await pageA.$eval("#mic-menu-btn", (el) => el.click());
     let micPolls = 0;
@@ -1257,53 +1256,9 @@ async function assertDownlinkLive(page, label, timeoutMs) {
       })),
     );
     console.log(`   mic menu: ${JSON.stringify(micItems)}`);
-    if (micItems.length < 2) {
-      throw new Error(`mic dropdown missing entries (noise row): ${JSON.stringify(micItems)}`);
+    if (micItems.length < 1) {
+      throw new Error(`mic dropdown has no device entries: ${JSON.stringify(micItems)}`);
     }
-    // The noise-suppression row is the last one (after the device rows +
-    // the separator); its data-on reflects the current state.
-    const noiseBefore = micItems.at(-1)?.on === "true";
-    const noiseState = await pageA.evaluate(async () => {
-      const s = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const settings = s.getAudioTracks()[0].getSettings();
-      for (const t of s.getAudioTracks()) t.stop();
-      return settings.noiseSuppression;
-    });
-    console.log(
-      `   noise suppression: menu says ${noiseBefore ? "on" : "off"}, track reports ${noiseState}`,
-    );
-    // Toggle it through the menu row; the durable effect is the stored
-    // preference (the fake device's track may ignore the constraint in
-    // headless — its getSettings().noiseSuppression is informational).
-    await pageA.$eval("#mic-menu .media-item:last-child", (el) => el.click());
-    await sleep(1000);
-    const noiseAfter = await pageA.evaluate(() => {
-      try {
-        return JSON.parse(localStorage.getItem("campfire.media") || "{}").noiseSuppression !== false;
-      } catch {
-        return true;
-      }
-    });
-    if (noiseAfter === noiseState) {
-      throw new Error(
-        `noise suppression toggle had no effect: pref still ${noiseState}`,
-      );
-    }
-    console.log(`   noise toggled: ${noiseState} → ${noiseAfter} (preference)`);
-    // Toggle back (the call keeps running with the preference restored).
-    await pageA.$eval("#mic-menu .media-item:last-child", (el) => el.click());
-    await sleep(1000);
-    const noiseRestored = await pageA.evaluate(() => {
-      try {
-        return JSON.parse(localStorage.getItem("campfire.media") || "{}").noiseSuppression !== false;
-      } catch {
-        return true;
-      }
-    });
-    if (noiseRestored !== noiseState) {
-      throw new Error(`noise suppression toggle-back failed: pref ${noiseRestored}`);
-    }
-    console.log(`   noise restored: ${noiseRestored}`);
     // Camera dropdown: enumerate + no-op pick (one device headless).
     await pageA.$eval("#cam-menu-btn", (el) => el.click());
     await waitUntil(

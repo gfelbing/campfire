@@ -55,12 +55,10 @@ export interface HeaderOptions {
     cams: MediaDeviceInfo[];
     micId?: string;
     camId?: string;
-    noise: boolean;
   }>;
-  /** The user picked a microphone / camera / noise-suppression state. */
+  /** The user picked a microphone / camera. */
   onSelectMic: (deviceId: string) => void;
   onSelectCamera: (deviceId: string) => void;
-  onNoiseSuppression: (on: boolean) => void;
 }
 
 export interface HeaderUI {
@@ -149,13 +147,12 @@ export function createHeader(
     menu.appendChild(b);
   }
 
-  /** The mic dropdown: microphone devices + the noise-suppression check
-   *  item. Filled on open (the device list can change; labels populate
-   *  once capture permission exists). */
+  /** The mic dropdown: microphone devices. Filled on open (the device
+   *  list can change; labels populate once capture permission exists). */
   async function renderMicMenu(): Promise<void> {
     try {
       micMenu.replaceChildren();
-      const { mics, micId, noise } = await opts.onListMediaDevices();
+      const { mics, micId } = await opts.onListMediaDevices();
       for (const d of mics) {
         deviceRow(
           micMenu,
@@ -165,29 +162,6 @@ export function createHeader(
           () => opts.onSelectMic(d.deviceId),
         );
       }
-      if (mics.length > 0) {
-        const sep = document.createElement("div");
-        sep.className = "media-sep";
-        micMenu.appendChild(sep);
-      }
-      // Noise suppression: a check item, not a device — clicking toggles
-      // it in place (the menu stays open).
-      const nc = document.createElement("button");
-      nc.type = "button";
-      nc.className = "map-item media-item";
-      nc.dataset.on = String(noise);
-      nc.title = "browser-side noise suppression on the microphone";
-      const ncCheck = document.createElement("span");
-      ncCheck.className = "mcheck";
-      ncCheck.textContent = noise ? "✓" : "";
-      const ncLabel = document.createElement("span");
-      ncLabel.textContent = "Noise cancellation";
-      nc.append(ncCheck, ncLabel);
-      nc.addEventListener("click", () => {
-        opts.onNoiseSuppression(!noise);
-        void renderMicMenu(); // re-render the check in place
-      });
-      micMenu.appendChild(nc);
       if (mics.length === 0) {
         const empty = document.createElement("div");
         empty.className = "map-empty";
