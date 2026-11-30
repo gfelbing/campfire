@@ -2,8 +2,8 @@ apiVersion: v2
 name: campfire
 description: virtual office — one Rust binary on one port (443 TCP + UDP), HTTP/3 + WebTransport.
 type: application
-version: 0.0.25
-appVersion: "0.0.25"
+version: 0.0.26
+appVersion: "0.0.26"
 keywords:
   - virtual-office
   - http3

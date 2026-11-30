@@ -4,6 +4,20 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.26] — 2026-11-30
+
+The container-repair release: the Docker build returns to a published
+Rust base image so the release pipeline can produce the 0.0.25 feature
+set as an image and Helm chart.
+
+### Fixed
+
+- The Docker build uses `rust:1.100-slim` instead of the nonexistent
+  `rust:1.100.1-slim` tag. The base supplies Rust 1.100 and rustup still
+  installs the exact 1.100.1 toolchain from `rust-toolchain.toml`; the
+  complete image build is verified locally, including the client build
+  and release server compilation.
+
 ## [0.0.25] — 2026-11-30
 
 The loss-hunting release: MoQ calls can now be put through reproducible
