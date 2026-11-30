@@ -4,6 +4,54 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.30] — 2026-11-30
+
+The patient listener release: when a receiver's audio ring starves — the
+playhead parks mid-phrase because the main thread was busy — the client
+now deepens its own playback floor instead of playing silence at a fixed
+40 ms budget, with hysteresis, a hard cap, and no feedback loop.
+
+### Fixed
+
+- Audio hiccups and high-frequency artifacts on a loaded laptop: when the
+  playhead parks (a ring underrun edge — a quantity that is zero on clean
+  paths), the 1 Hz stall watchdog now raises the downlink's playback floor
+  in doubling steps (40 → 80 → 160 → 240 ms). The raise is hysteresis-
+  cooled (at most one per 5 seconds) and never decays: the deeper floor
+  (the paced wait's headroom is one floor, so the steady-state ring depth
+  is ~1.5× the floor) absorbs the stall that caused the underrun, so the
+  underruns — and with them the raises — stop. A full downlink rebuild
+  resets the floor to the base budget. The driver is deliberately the
+  local underrun counter, not the `Sync` jitter estimate that pinned the
+  reverted first adaptive scheme at its cap on clean paths.
+- Each raise is now churn-free: the audio decoder's subscribe effect read
+  the delay signal (for an unused `"instant"` mode), so every runtime
+  push re-ran the whole decode graph — re-subscribe, re-anchor, gap,
+  push again. A `@moq/watch` main-bundle patch (11th edit,
+  `third_party/moq-watch/patch.mjs`) removes that read; a push now reaches
+  the ring through `setLatency` alone (headroom, drain floor and capacity
+  follow), and the only cost of a raise is parking until the ring refills
+  to the new floor — at most one floor-step of silence, on an underrun
+  that is already silent.
+- The uplink capture pump no longer drops audio quanta under
+  backpressure: the stock pump silently discarded samples whenever the
+  32-quantum queue filled (video encode bursts run on the same main
+  thread), and every drop burst ended in an Opus `reset()` +
+  `configure()` — an audible crackle for every receiver. A
+  `@moq/publish` patch holds quanta in a pending list (30 s cap) and
+  drains on pull: samples arrive late instead of being lost, which is
+  exactly what the receiver's 4× jitter ring and catch-up drain exist to
+  absorb.
+
+### Changed
+
+- The MoQ e2e suite functionally covers the new behavior: a receiver-side
+  main-thread starve (3×400 ms) must produce underrun edges and a raise
+  capped at 240 ms (the join-window sampler asserts the floor never
+  exceeds the cap — the runaway detector for the old failure mode), and
+  `E2E_AUDIO_ADAPTIVE=0` runs the fixed-floor A/B, where the target must
+  never move.
+
 ## [0.0.29] — 2026-11-30
 
 The invisible-swap release: switching camera or microphone mid-call no
