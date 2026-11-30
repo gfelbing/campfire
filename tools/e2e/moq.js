@@ -64,6 +64,40 @@ function arg(name, fallback) {
 
 const URL_BASE = arg("url", "https://localhost:8443");
 const hostport = new URL(URL_BASE).host;
+// Loss/reorder emulation (docs/dev/loss-reordering.md §2 step 0): with
+// --loss/--reorder/--delay set, run the user-space proxy in-process in
+// front of the real server and point the browser at it instead — no root
+// needed. The proxy degrades both directions on the QUIC path; TCP (the
+// bootstrap) passes through untouched. `--url` keeps pointing at the
+// server; only the port is rewritten to the proxy's.
+const LOSS = Number(arg("loss", "0"));
+const REORDER = Number(arg("reorder", "0"));
+const DELAY = Number(arg("delay", "0"));
+const USE_PROXY = LOSS > 0 || REORDER > 0 || DELAY > 0;
+let urlBase = URL_BASE;
+let effectiveHostport = hostport;
+// The proxy binds asynchronously (CJS has no top-level await): the main
+// IIFE awaits `proxyReady` before launching pages — URL uses stay behind
+// that point. Stop the proxy when the run ends (kill switch in moq.js's
+// exit paths uses process exit; the OS reclaims the sockets anyway).
+const proxyReady = USE_PROXY
+  ? require("./lossproxy")
+      .start({
+        upstreamPort: new URL(URL_BASE).port || 443,
+        loss: LOSS,
+        reorder: REORDER,
+        delay: DELAY,
+      })
+      .then((p) => {
+        const u = new URL(URL_BASE);
+        u.port = String(p.port);
+        urlBase = u.toString().replace(/\/$/, "");
+        effectiveHostport = u.host;
+        console.log(
+          `   loss proxy: ${urlBase} (upstream ${URL_BASE}, loss ${LOSS}% reorder ${REORDER}% delay ${DELAY}ms)`,
+        );
+      })
+  : Promise.resolve();
 // Unique per run: earlier runs' sessions may still sit in the server's
 // reconnect window / QUIC idle timeout, so shared names would be ambiguous.
 const STAMP = Date.now().toString(36).slice(-5);
@@ -449,6 +483,7 @@ async function assertDownlinkLive(page, label, timeoutMs) {
 }
 
 (async () => {
+  await proxyReady;
   const browser = await puppeteer.launch({
     executablePath: BROWSER,
     headless: true,
@@ -476,7 +511,7 @@ async function assertDownlinkLive(page, label, timeoutMs) {
       // browsers suspend until a user gesture — headless has none.
       "--autoplay-policy=no-user-gesture-required",
       // Force the HTTP/3 path (the dev server has no Alt-Svc history).
-      `--origin-to-force-quic-on=${hostport}`,
+      `--origin-to-force-quic-on=${effectiveHostport}`,
       "--enable-features=WebTransportAllowThreaded",
     ],
   });
@@ -627,7 +662,7 @@ async function assertDownlinkLive(page, label, timeoutMs) {
     }
 
     console.log("1. join both pages (URL params, HTTP/3 forced)…");
-    await pageA.goto(`${URL_BASE}/?room=${ROOM}&name=${NAME_A}&color=%23e05f38`, {
+    await pageA.goto(`${urlBase}/?room=${ROOM}&name=${NAME_A}&color=%23e05f38`, {
       waitUntil: "domcontentloaded",
     });
     // Optional: delay B's join (DELAY_JOIN_B_MS) so A publishes alone for
@@ -638,7 +673,7 @@ async function assertDownlinkLive(page, label, timeoutMs) {
       console.log(`   (holding B back ${delayJoinB} ms so A publishes alone first)`);
       await sleep(delayJoinB);
     }
-    await pageB.goto(`${URL_BASE}/?room=${ROOM}&name=${NAME_B}&color=%23388ee0`, {
+    await pageB.goto(`${urlBase}/?room=${ROOM}&name=${NAME_B}&color=%23388ee0`, {
       waitUntil: "domcontentloaded",
     });
 

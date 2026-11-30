@@ -188,6 +188,22 @@ export interface MoqDownHook {
   syncMaxAge: number | null;
   mainStatus: string;
   scrStatus: string;
+  /** Cumulative loss/reorder diagnostics (docs/dev/loss-reordering.md
+   *  §2 step 0), computed per 1 Hz hook tick:
+   *  - `gaps` / `gapMs`: holes that appeared in the decoded-audio timeline
+   *    (a dropped group leaves a permanent hole between buffered ranges —
+   *    the media around it decodes fine, so this is *loss*, not a stall).
+   *  - `reanchors`: the ring playhead jumped backwards (timeline reset:
+   *    re-anchor storm or watchdog recovery) — each one is an audible pop.
+   *  - `underruns`: the decoder's stalled flag went up while the
+   *    broadcast was live (the ring drained faster than delivery). */
+  gaps: number;
+  gapMs: number;
+  reanchors: number;
+  underruns: number;
+  /** Live delay (ms) the adaptive audio target currently holds
+   *  (`Infinity` before the first adaptation). */
+  audioDelayTarget: number;
 }
 
 declare global {
@@ -313,6 +329,28 @@ interface Downlink {
   /** Debounce timer for the re-announce pulse; null when none pending. */
   pulseTimer: number | null;
   unsubs: Array<() => void>;
+  /** Loss/diagnostic accumulators (the e2e hook above). */
+  diagGaps: number;
+  diagGapMs: number;
+  diagReanchors: number;
+  diagUnderruns: number;
+  /** Previous hook tick's ring playhead (ms) and stalled flag, for the
+   *  1 Hz diffs. */
+  diagLastClock: number | null;
+  diagLastStalled: boolean;
+  /** Hole intervals (ms, media timeline) already counted, so a
+   *  persistent hole is not re-counted every tick. */
+  diagHoles: { start: number; end: number }[];
+  /** The downlink's audio delay signals — reported via the e2e hook
+   *  (`audioDelayTarget`). Never pushed at runtime: an earlier adaptive
+   *  scheme drove them from the `Sync` jitter estimate and had to be
+   *  reverted (loss-reordering §4): the estimate reads ~100–200 ms even
+   *  on clean paths, pinning the target at the cap, and each push re-ran
+   *  the library's subscribe effects (the re-anchor churn) — audio delay
+   *  ballooned to seconds. Fixed `AUDIO_DELAY_MS` until a trustworthy
+   *  signal exists. */
+  audDelaySig: Signal<Net.Time.Milli>;
+  audBufferSig: Signal<Net.Time.Milli>;
 }
 
 /** A live call session: the MoQ connection plus both media directions. */
@@ -518,32 +556,34 @@ export class MoqCall {
       // granted slice (advisory: the transport sheds whatever excess
       // slips through).
       bandwidth: this.allocator ?? undefined,
-      // A keyframe about every second: a late-joining downlink starts
-      // decoding at the next keyframe (fast-start, docs §10 T7).
       config: {
-        keyframeInterval: Net.Time.Milli(1000),
-        // Auto-sizing bound (the capture is capped at 800x600):
-        // nothing above it, so the bandwidth grant has a ceiling to
-        // scale down from. 480x360 (§9.2): the software pipeline
-        // (OpenH264 encode + WebCodecs decode, both ends) is the CPU
-        // driver, and pixels × fps is what it scales with — bitrate
-        // alone does not cut it (OpenH264 ignores bitrate without
-        // frame-skip). −65% pixel work vs 800x600. The e2e harness
-        // overrides this (320x240, see the launch args).
+        // One rendition for everyone (loss-reordering §5.3, simplified
+        // after the black-tile finding: the ladder's low rung never got
+        // frame data through the shared capture). Tile-sized by design:
+        // pixels × fps × bitrate is what the software pipeline scales
+        // with (latency-optimization §9.2), and the 2 s keyframes halve
+        // the per-second full-frame flights that stall the audio
+        // streams. The e2e harness can override maxPixels (320x240).
         maxPixels:
           (__CAMPFIRE_DEBUG__ && window.__campfire_video_maxpx) ||
-          480 * 360,
-        frameRate: 30,
-        // Hard bitrate cap (docs/dev/latency-optimization.md §2 step 4):
-        // without it a video rendition may claim the entire uplink
-        // estimate, and every 1 s keyframe flight then saturates the
-        // shared connection's congestion window and stalls the audio
-        // streams too. The cap leaves headroom for mic + screen even
-        // on a small uplink; the allocator's grant can only go lower.
-        maxBitrate: 1_500_000,
+          320 * 240,
+        frameRate: 20,
+        maxBitrate: 500_000,
+        keyframeInterval: Net.Time.Milli(2000),
       },
     });
   }
+  // NOTE (scaling, docs/dev/loss-reordering.md §5): call-size-dependent
+  // encoder *retuning* was attempted twice and reverted twice. Any config
+  // change that moves the bitrate rewrites the catalog → re-announce →
+  // the SFU re-routes → every participant's subscriptions AND publish
+  // streams abort and re-anchor. Firing that on join/leave (exactly when
+  // N grows) churns all N clients simultaneously and wedged a 3-tab call.
+  // A two-rung ladder (v + vl, subscriber-side switching) was tried next
+  // and also rolled back: the low rung never got frames through the
+  // shared capture (black tiles for every vl subscriber). What stands is
+  // the simplification: ONE tile-sized rendition for everyone — that is
+  // what bounds per-participant cost.
 
   /** Build (or rebuild) the mic capture + encoder for `track` (see
    *  `buildVideo`). */
@@ -843,6 +883,15 @@ export class MoqCall {
       audEnabled,
       pulseTimer: null,
       unsubs: [],
+      diagGaps: 0,
+      diagGapMs: 0,
+      diagReanchors: 0,
+      diagUnderruns: 0,
+      diagLastClock: null,
+      diagLastStalled: false,
+      diagHoles: [],
+      audDelaySig,
+      audBufferSig,
     };
     // The decoder's context/root are created when the audio rendition
     // resolves; wire them to the speakers (through the silent-zone gain)
@@ -933,11 +982,22 @@ export class MoqCall {
         // latency rise or a join anchor; only a parked playhead that
         // outlives the pulse path escalates to a rebuild. The flap guard
         // backs off exponentially per rebuild of this downlink (5 s, 10 s,
-        // 20 s … capped at 60 s), so a wedge that comes back keeps the
-        // recovery churn bounded instead of rebuilding every 5 s forever.
+        // 10 s cap), so a wedge that comes back keeps the recovery churn
+        // bounded instead of rebuilding every 5 s forever.
         if (d.clockStallSeconds >= 2) {
           const now = Date.now();
-          const backoff = Math.min(5_000 << Math.min(d.rebuilds, 4), 60_000);
+          // Escalation 2a (soft reset, loss-reordering §2 step 5): before
+          // Soft reset removed (A/B, 4-tab regression): the
+          // `Decoder.reset()` re-anchor wedged the pipeline instead of
+          // reviving it (clock=0 with ~1 s buffered, not draining), and
+          // the verify window + backoff let the delay ratchet between
+          // rebuilds. The rebuild re-anchors reliably — pay it promptly.
+          // Backoff cap 10 s (was 60 s): a wedged downlink is silence
+          // with a ratcheting delay — the rebuild's pop is strictly
+          // better than dead air, so never park the recovery for a
+          // minute. 4-tab finding: multiple wedged downlinks per client
+          // + a 60 s cap = "indefinitely increasing audio delay".
+          const backoff = Math.min(5_000 << Math.min(d.rebuilds, 1), 10_000);
           if (now - d.lastRebuildAt >= backoff) {
             d.rebuilds++;
             d.lastRebuildAt = now;
@@ -965,7 +1025,7 @@ export class MoqCall {
         if (d.stallSeconds === 2) {
           d.stallCycles++;
           const now = Date.now();
-          const backoff = Math.min(5_000 << Math.min(d.rebuilds, 4), 60_000);
+          const backoff = Math.min(5_000 << Math.min(d.rebuilds, 1), 10_000);
           if (d.stallCycles >= 2 && now - d.lastRebuildAt >= backoff) {
             d.rebuilds++;
             d.lastRebuildAt = now;
@@ -1472,6 +1532,7 @@ export class MoqCall {
           syncMaxAge: d.audDecoder.sync.out.maxAge.peek() ?? null,
           mainStatus: d.broadcast.out.status.peek(),
           scrStatus: d.scrBroadcast.out.status.peek(),
+          ...this.diagOf(d),
       };
     }
     window.__campfire_moq_down = down;
@@ -1484,5 +1545,53 @@ export class MoqCall {
     let ms = 0;
     for (const r of d.audDecoder.out.buffered.peek() ?? []) ms += r.end - r.start;
     return ms;
+  }
+
+  /** Per-tick loss/diagnostic diff for one downlink (e2e hook only —
+   *  refreshDownlinks is the sole caller, at 1 Hz). Detects, cumulatively:
+   *  new holes in the decoded-audio timeline (dropped groups), backwards
+   *  playhead jumps (re-anchors), and stalled-flag rises while live
+   *  (underruns). A hole is counted once; the interval list keeps the
+   *  same hole from re-counting on later ticks. */
+  private diagOf(d: Downlink): Pick<
+    MoqDownHook,
+    "gaps" | "gapMs" | "reanchors" | "underruns" | "audioDelayTarget"
+  > {
+    const clock = d.audDecoder.out.timestamp.peek() ?? null;
+    if (clock !== null && d.diagLastClock !== null) {
+      if (clock < d.diagLastClock - 50) d.diagReanchors++;
+    }
+    d.diagLastClock = clock;
+    const stalled = d.audDecoder.out.stalled.peek();
+    if (stalled && !d.diagLastStalled && this.statusOf(d) === "live") {
+      d.diagUnderruns++;
+    }
+    d.diagLastStalled = stalled;
+    // Holes: a gap between consecutive buffered ranges that was not
+    // there last tick. Counted once (the interval persists until the
+    // ranges on one side are consumed).
+    const ranges = d.audDecoder.out.buffered.peek() ?? [];
+    const holes: { start: number; end: number }[] = [];
+    for (let i = 1; i < ranges.length; i++) {
+      const gap = ranges[i].start - ranges[i - 1].end;
+      if (gap > 30) holes.push({ start: ranges[i - 1].end, end: ranges[i].start });
+    }
+    for (const h of holes) {
+      const seen = d.diagHoles.some(
+        (p) => Math.abs(p.start - h.start) < 10 && Math.abs(p.end - h.end) < 10,
+      );
+      if (!seen) {
+        d.diagGaps++;
+        d.diagGapMs += h.end - h.start;
+      }
+    }
+    d.diagHoles = holes;
+    return {
+      gaps: d.diagGaps,
+      gapMs: Math.round(d.diagGapMs),
+      reanchors: d.diagReanchors,
+      underruns: d.diagUnderruns,
+      audioDelayTarget: Number(d.audDelaySig.peek()),
+    };
   }
 }

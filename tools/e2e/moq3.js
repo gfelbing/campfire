@@ -27,6 +27,36 @@ function arg(name, fallback) {
 
 const URL_BASE = arg("url", "https://localhost:8443");
 const hostport = new URL(URL_BASE).host;
+// Loss/reorder emulation (docs/dev/loss-reordering.md §2 step 0): with
+// --loss/--reorder/--delay set, run the user-space proxy (lossproxy.js)
+// in-process in front of the real server and point the browser at it —
+// no root needed. The proxy degrades both directions on the QUIC path;
+// TCP passes through untouched. Binds asynchronously, so the IIFE below
+// awaits `proxyReady` before any URL use.
+const LOSS = Number(arg("loss", "0"));
+const REORDER = Number(arg("reorder", "0"));
+const DELAY = Number(arg("delay", "0"));
+const USE_PROXY = LOSS > 0 || REORDER > 0 || DELAY > 0;
+let urlBase = URL_BASE;
+let effectiveHostport = hostport;
+const proxyReady = USE_PROXY
+  ? require("./lossproxy")
+      .start({
+        upstreamPort: new URL(URL_BASE).port || 443,
+        loss: LOSS,
+        reorder: REORDER,
+        delay: DELAY,
+      })
+      .then((p) => {
+        const u = new URL(URL_BASE);
+        u.port = String(p.port);
+        urlBase = u.toString().replace(/\/$/, "");
+        effectiveHostport = u.host;
+        console.log(
+          `   loss proxy: ${urlBase} (upstream ${URL_BASE}, loss ${LOSS}% reorder ${REORDER}% delay ${DELAY}ms)`,
+        );
+      })
+  : Promise.resolve();
 const BROWSER = arg("browser", "brave");
 const ROOM = arg("room", "island");
 const SAMPLE_SECONDS = Number(arg("seconds", "20"));
@@ -93,7 +123,11 @@ const presenceNames = (page) =>
     [...document.querySelectorAll(".presence-name")].map((e) => e.textContent),
   );
 
-const browserArgs = [
+// NOTE: `effectiveHostport` is read lazily (a getter, evaluated at
+// launch time inside the IIFE, after `await proxyReady`) — a top-level
+// template would freeze the pre-proxy origin and QUIC would be forced
+// on the wrong port.
+const browserArgs = () => [
     "--no-sandbox",
     "--disable-dev-shm-usage",
     "--use-fake-ui-for-media-stream",
@@ -103,11 +137,12 @@ const browserArgs = [
       ? [`--ignore-certificate-errors-spki-list=${devCertSpki()}`]
       : []),
     "--autoplay-policy=no-user-gesture-required",
-    `--origin-to-force-quic-on=${hostport}`,
+    `--origin-to-force-quic-on=${effectiveHostport}`,
     "--enable-features=WebTransportAllowThreaded",
   ];
 
 (async () => {
+  await proxyReady;
   let failed = false;
   const pages = [];
   try {
@@ -122,7 +157,7 @@ const browserArgs = [
         executablePath: BROWSER,
         headless: true,
         dumpio: false,
-        args: browserArgs,
+        args: browserArgs(),
       });
       console.log(`   launched browser ${i}`);
       const page = await instance.newPage();
@@ -178,6 +213,8 @@ const browserArgs = [
     for (const page of pages) {
       await page.evaluateOnNewDocument(() => {
         window.__campfire_audio_ms = 200;
+        // Matches the production rendition bound (moq.ts buildVideo:
+        // one tile-sized rendition for everyone).
         window.__campfire_video_maxpx = 320 * 240;
       });
     }
@@ -191,7 +228,7 @@ const browserArgs = [
     console.log(`1. join ${PAGES_N} pages…`);
     for (const [i, page] of pages.entries()) {
       await page.goto(
-        `${URL_BASE}/?room=${ROOM}&name=${NAMES[i]}&color=${colors[i]}`,
+        `${urlBase}/?room=${ROOM}&name=${NAMES[i]}&color=${colors[i]}`,
         { waitUntil: "domcontentloaded" },
       );
       console.log(`   page${i} loaded`);
@@ -319,6 +356,11 @@ const browserArgs = [
           } else {
             report.push(
               `p${i}/${id.slice(0, 8)}: frames ${e.frames} aud ${e.audioBytes}B delay ${delayMs.toFixed(0)}ms jit ${e.jitter?.toFixed(0)} st ${e.status}` +
+                // Loss diagnostics (docs/dev/loss-reordering.md §2 step
+                // 0): cumulative dropped-group holes, their total span,
+                // playhead re-anchors and ring underruns. Always shown —
+                // zero under them is the clean-path baseline.
+                ` [loss: gaps=${e.gaps ?? "?"}/${e.gapMs ?? "?"}ms reanch=${e.reanchors ?? "?"} under=${e.underruns ?? "?"} tgt=${e.audioDelayTarget != null && isFinite(e.audioDelayTarget) ? e.audioDelayTarget.toFixed(0) : "?"}ms rend=${e.camTrack ?? "?"}/${e.camAvail ?? "?"}(${e.camCfg ?? "?"})]` +
                 (delayMs > 2000
                   ? ` [stall: audStalled=${e.audStalled} ctx=${e.audCtx} clock=${e.audClock != null ? e.audClock.toFixed(0) : "null"} buf=${e.bufferedMs?.toFixed(0)}ms root=${e.audRoot} en=${e.audEnabled}]`
                   : ""),

@@ -158,6 +158,47 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
   const tilesEl = root.querySelector<HTMLElement>(".theater-tiles")!;
   const localTile = root.querySelector<HTMLElement>(".theater-tile.local")!;
   const pip = root.querySelector<HTMLVideoElement>(".theater-pip")!;
+
+  // --- local speaking indicator -----------------------------------------
+  // The same "speaking" pulse the peer tiles get from their downlink
+  // analysers, driven by an analyser on our own mic instead. The PiP is
+  // muted (no local echo), so the stream must be tapped directly.
+  let selfAudio: { cleanup: () => void } | null = null;
+  function watchSelfAudio(stream: MediaStream | null): void {
+    selfAudio?.cleanup();
+    selfAudio = null;
+    if (!stream || stream.getAudioTracks().length === 0) return;
+    const ctx = new AudioContext();
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    source.connect(analyser);
+    const bins = new Uint8Array(analyser.frequencyBinCount);
+    const timer = window.setInterval(() => {
+      // Autoplay policy: a context created outside the direct gesture
+      // path starts suspended and reads zeros forever — resume it until
+      // it runs (the call join click has long passed by the first tick).
+      if (ctx.state === "suspended") {
+        void ctx.resume();
+        return;
+      }
+      analyser.getByteFrequencyData(bins);
+      let sum = 0;
+      for (const v of bins) sum += v;
+      const level = sum / bins.length;
+      // Same threshold as the peer tiles' pulse (callui.setPeerLevel).
+      // The class goes on the VIDEO element: the CSS rule is
+      // `.theater-tile video.speaking` (mirroring the canvases).
+      pip.classList.toggle("speaking", level > 24);
+    }, 100);
+    selfAudio = {
+      cleanup() {
+        window.clearInterval(timer);
+        pip.classList.remove("speaking");
+        void ctx.close();
+      },
+    };
+  }
   const focus = root.querySelector<HTMLElement>(".theater-focus")!;
   const focusSlot = root.querySelector<HTMLElement>(".theater-focus-slot")!;
 
@@ -349,6 +390,7 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
     },
     setLocalStream(stream) {
       pip.srcObject = stream;
+      watchSelfAudio(stream);
     },
     setLocalVideo(on) {
       pip.classList.toggle("hidden", !on);

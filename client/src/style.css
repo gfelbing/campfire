@@ -1014,7 +1014,8 @@ body {
   display: block;
 }
 
-.theater-tile canvas.speaking {
+.theater-tile canvas.speaking,
+.theater-tile video.speaking {
   outline: 3px solid #4d9e57;
   outline-offset: -3px;
 }

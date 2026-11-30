@@ -208,6 +208,22 @@ e2e *args:
 moq-e2e *args:
 	node tools/e2e/moq.js --browser "$(command -v brave || command -v chromium || echo chromium)" "$@"
 
+# Loss/reorder emulation (docs/dev/loss-reordering.md §2 step 0): run the
+# MoQ three-party e2e through the user-space loss proxy — no root needed.
+# The proxy degrades the QUIC path in both directions (dropped datagrams,
+# held-back packets that a later one overtakes, added delay); TCP passes
+# through. The harness points the browser at the proxy and keeps the
+# server untouched. Example:
+#   just moq-lossy 5        # 5% loss, default reorder/delay
+#   just moq-lossy 10 8 30  # 10% loss, 8% reordered, +30ms
+# Args: loss% (default 5), reorder probability % (default 4), extra delay
+# ms (default 20). Also available on the two-party harness: pass
+# `--loss/--reorder/--delay` to `node tools/e2e/moq.js`.
+moq-lossy loss="5" reorder="4" delay="20":
+	node tools/e2e/moq3.js \
+	  --browser "$(command -v brave || command -v chromium || echo chromium)" \
+	  --loss {{loss}} --reorder {{reorder}} --delay {{delay}}
+
 # MoQ soak (issues.md issue 8.6): the full MoQ e2e plus a hold of N minutes
 # (default 30, pass one to override) in which both clients keep their call
 # live; asserts continuous delivery, a stable origin gauge, no panics and a
