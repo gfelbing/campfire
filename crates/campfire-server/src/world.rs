@@ -56,7 +56,6 @@ pub type UserId = String;
 #[derive(Clone)]
 struct Member {
     name: String,
-    #[allow(dead_code)] // consumed by the client renderer in Phase 4
     avatar: Option<Avatar>,
     pos: (f32, f32),
     dir: Dir,
@@ -737,6 +736,12 @@ impl World {
     /// an Arc), and dirty is cleared under the lock because the entries
     /// were copied out.
     pub fn tick(&self) {
+        // Parked reconnect identities expire on the tick, not only at the
+        // next join: churn without rejoins must not leak `left` entries.
+        self.left
+            .lock()
+            .unwrap()
+            .retain(|_, e| e.left_at.elapsed() < self.reconnect_window);
         let (ended, rooms_out): (Vec<u64>, RoomsOut) = {
             let mut rooms = self.rooms.lock().unwrap();
             let window = self.reconnect_window;
@@ -2536,6 +2541,24 @@ mod tests {
         // Past the window the token is dead: a late rejoin is a fresh user.
         let (a2, _, _) = join_token(&world, "office", "alice", Some(&a_token));
         assert_ne!(a2.id, a.id, "an expired leave is a fresh identity");
+    }
+
+    #[test]
+    fn left_entries_expire_on_the_tick_without_a_rejoin() {
+        let world = World::new(test_maps()).with_reconnect_window(Duration::from_millis(50));
+        let (a, _, a_session) = join_token(&world, "office", "alice", None);
+        world.leave("office", &a.id, a_session);
+        assert_eq!(
+            world.left.lock().unwrap().len(),
+            1,
+            "the leave parks the identity"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        world.tick();
+        assert!(
+            world.left.lock().unwrap().is_empty(),
+            "the tick sweeps the parked identity without any rejoin"
+        );
     }
 
     #[test]
