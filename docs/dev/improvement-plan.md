@@ -33,10 +33,12 @@
   floor to receiver underruns`.
 - Release flow: `.agents/skills/release/SKILL.md` (bump all version files,
   changelog, commit `release: X.Y.Z`, tag `vX.Y.Z`, push both).
-- Key constants (as of 0.0.30): `TICK = 50 ms`, `ROOM_CAP = 2048`,
-  `RECONNECT_WINDOW = 30 s`, `BUBBLE_RADIUS = 1.0` tile, `VOICE_ONLY_AT = 9`
-  (client, `call/manager.ts`), `VIDEO_FPS = 20`, `MAX_DATAGRAM_BYTES = 1200`,
-  `POOL_EXPIRY = 10 s`, `POOL_CAPACITY = 16 MiB` (fanout),
+- Key constants: `TICK = 50 ms`, `ROOM_CAP = 100` (flag),
+  `RECONNECT_WINDOW = 30 s`, `BUBBLE_RADIUS = 1.0` tile, `VOICE_ONLY_AT = 10`
+  (client, `call/manager.ts`), `CALL_CAP = 10` (flag), `LARGE_CALL_AT = 6`
+  (client, `call/budget.ts` — 6+ participants build at 15 fps / 0.4 Mbps
+  camera + screen), `MAX_DATAGRAM_BYTES = 1200`, `POOL_EXPIRY = 10 s`,
+  `POOL_CAPACITY = 16 MiB` (fanout),
   `AUDIO_DELAY_MS = 40` / `AUD_DELAY_MAX_MS = 240` (client adaptive).
 
 ## Audit findings (v0.0.30)
@@ -179,12 +181,18 @@ participant count (P1.3) so the peak is bounded by design.
       per-call participants gauge (`campfire_call_participants`), tick
       histogram `campfire_tick_seconds` (edges 1/10/100/500 ms/1 s; the old
       mean-based `tick_seconds_total`/`ticks_total` are gone). — `6573152`
-- [ ] **P1.3** Client: `VOICE_ONLY_AT` decision + participant-adaptive
-      encode budget in the uplink (recommended: `VOICE_ONLY_AT = 10`,
-      ≤5 participants → current cap, 6–10 → ≤ ~1 Mbps uplink, e.g.
-      640×360@15). Lands in the uplink half of `moq.ts` (the D2 split
-      kept the uplink with the call session; `buildVideo`/
-      `startStatsPoll`/allocator are where the budget attaches).
+- [x] **P1.3** Client: `VOICE_ONLY_AT` decision + participant-adaptive
+      encode budget in the uplink. `VOICE_ONLY_AT = 10` (a full call goes
+      voice — the biggest calls bound egress by design). Budget in new
+      `client/src/call/budget.ts`: ≤5 participants → the tile-sized
+      baseline (20 fps, 0.5 Mbps camera, 0.8 Mbps screen); 6+ → 15 fps,
+      0.4 Mbps camera + screen (per-sender ≤ ~1 Mbps). Chosen ONCE per
+      encoder build (call start, screen-share start) from the roster then
+      known — **never retuned live** (the twice-reverted catalog-churn
+      history, moq.ts NOTE + loss-reordering §5). `scaledVideoSource` paces
+      every camera source (swap, test frames) at the call's built fps.
+      3 unit tests in `budget.test.ts`; the 3-tab e2e is unchanged (it
+      builds at the small tier). — `037fc88`
 - [ ] **P1.5 / B4** Stash-and-apply `call_start` re-syncs during
       "joining" (apply on transition to "in-call").
 - [ ] **P1.6** N-way validation: extend `moq3.js` to N participants
@@ -240,12 +248,12 @@ identity can cross origins via URL params, no auth-model change.
 P0 → P1.1/P1.2/P1.4 (server caps + metrics) → P2.5 (D2 split) → P1.3
 (client threshold + encode budget) → P1.5/P1.6 → P2.1–P2.4 → P2.6.
 Cap-first: the targets are *safe* before they're *comfortable*; metrics land
-before sharding prep so the tripwires exist when needed. **Status: P0 +
-P1 server side + P2.5 done; next is P1.3 (client threshold + encode
-budget).**
+before sharding prep so the tripwires exist when needed.
+
+**Status: P0 + P1 (caps, metrics, client budget) + P2.5 done; next is
+P1.5/P1.6 (call_start re-sync stash + N-way validation).**
 
 ### P1 follow-up debt (discovered during P2.5)
-
 - **Zone-call re-creation flap.** A zone call that drops to one
   participant ends (`leave_call`'s `last_left` rule) even while the zone
   still has occupants; the zone then recreates with an arbitrary pair of
@@ -261,6 +269,28 @@ budget).**
 
 ## Progress log
 
+- **2026-07-08 (cont. 5)** — P1.3 done in `037fc88`: `VOICE_ONLY_AT = 9
+  → 10` (a full call goes voice-only; the 📷 override is unchanged) and a
+  participant-adaptive uplink budget in the new `client/src/call/`
+  `budget.ts` (≤5 → the 20 fps / 0.5 Mbps camera / 0.8 Mbps screen
+  baseline; 6+ → 15 fps / 0.4 + 0.4 Mbps, so a full call bounds
+  per-sender egress under ~1 Mbps by design). The tier is chosen ONCE
+  per encoder build — call start (new `MoqCallOpts.participants`,
+  manager passes `roster.length`) and screen-share start (running
+  roster via the add/remove-participant bookkeeping) — and fixed for
+  the life of that encoder; live retuning stays banned (the twice-
+  reverted catalog-churn history is now recorded in loss-reordering
+  §5.3 step 3 + the `moq.ts` NOTE). `scaledVideoSource` gained an fps
+  parameter so every camera source (device swap, test frames) paces at
+  the call's BUILT rate (`cameraBudget` field), not today's roster;
+  the old `VIDEO_FPS` constant is gone (baseline 20 lives in
+  `videoBudget`). Docs de-staled where they described the reverted
+  live-retune attempt: loss-reordering §5 baseline caps + multi-party
+  paragraph, latency-optimization step-4 status line, protocol.md
+  Limits. 3 unit tests (tier table, 5/6 boundary, full-call ≤ 1 Mbps);
+  tsc + lint + 31 unit tests; full moq.js e2e PASS on the throwaway
+  9443 server (3 tabs build at the small tier — zero e2e assertion
+  changes). `just ci` green.
 - **2026-07-08 (cont. 4)** — D2 split done in `ae6a810` + `f5a8d30`:
   `client/src/call/moq.ts` 1901 → 754 lines; new `types.ts` (211: shared
   types + the C14 window-hook declarations, re-exported from `moq.ts` so
