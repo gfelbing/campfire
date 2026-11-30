@@ -6,9 +6,9 @@
 
 ## Target picture
 
-- **100 users per map** (design point; `ROOM_CAP` currently 2048).
-- **10 users per call** (video calls up to 10; server-side cap does not
-  exist today — the bubble engine admits everyone in radius).
+- **100 users per map** (design point; `ROOM_CAP` 100, flag-configurable).
+- **10 users per call** (server-side `CALL_CAP = 10`, flag-configurable;
+  over-cap users stay bystanders, re-admitted when a slot frees).
 - **Later: horizontal scale-out on map-basis** — one campfire instance per
   map (or map group), each still a single-port binary. Identity is already
   per-map (fresh id per room, no accounts), so sharding needs routing, not
@@ -88,10 +88,18 @@ Only B5. `clippy -D warnings` + `eslint` are clean otherwise.
   minified bundles in `postinstall`; 11 main-bundle rules in
   `third_party/moq-watch/patch.mjs`). Biggest systemic risk; all three
   client patches are plausibly upstreamable.
-- **D2** `client/src/call/moq.ts` — 1901 lines (uplink, downlinks, sync,
-  adaptive delay, stall detection, e2e hooks). Split candidates:
-  `uplink.ts` / `downlink.ts` / `sync.ts` / `adaptive.ts`. Do the split
-  **before** adding the participant-adaptive encode budget (P1.3).
+- **D2** `client/src/call/moq.ts` — was 1901 lines (uplink, downlinks, sync,
+  adaptive delay, stall detection, e2e hooks). **Done** (`ae6a810`,
+  `f5a8d30`): split into `types.ts` (shared types + e2e window-hook
+  declarations), `downlink.ts` (a `DownlinkManager` per call: one watch
+  pipeline per participant, the 1 Hz stall watchdog, the adaptive audio
+  delay, audio-graph wiring, e2e recorder + hook refresh), and `moq.ts`
+  (call lifecycle + uplink: capture/encode, bandwidth allocator, ~1 Hz
+  stats poll, screen share). The plan's separate `uplink.ts` was folded
+  into the call file — the uplink and the session it reserves bandwidth
+  on are one unit; the boundary that matters (uplink never touches
+  downlink code, and vice versa) holds. P1.3's encode budget lands in
+  `moq.ts` next to `buildVideo`/`startStatsPoll`.
 - **D3** `tools/e2e/moq.js` — 1790 lines, one script; 8443 hardcoded in
   `just ci-e2e` and harness defaults.
 - **D4** Global `rooms` Mutex + single tick task. Fine for the targets
@@ -167,13 +175,16 @@ participant count (P1.3) so the peak is bounded by design.
 - [x] **P1.2** `ROOM_CAP` default 100, flag-configurable (+ test + docs).
       — `dd25a24`. Flags: `--room-cap` (≥ 1, default 100), `--call-cap`
       (≥ 2, default 10), clap range-validated, wired in `api.rs` AppState.
-- [ ] **P1.4** Metrics: per-room user gauge (`campfire_users{room=...}`),
-      per-call participants gauge, tick-latency **p99** (histogram or
-      exponential buckets; today only the mean via `tick_micros`).
+- [x] **P1.4** Metrics: per-room user gauge (`campfire_users_by_room{room=…}`),
+      per-call participants gauge (`campfire_call_participants`), tick
+      histogram `campfire_tick_seconds` (edges 1/10/100/500 ms/1 s; the old
+      mean-based `tick_seconds_total`/`ticks_total` are gone). — `6573152`
 - [ ] **P1.3** Client: `VOICE_ONLY_AT` decision + participant-adaptive
       encode budget in the uplink (recommended: `VOICE_ONLY_AT = 10`,
       ≤5 participants → current cap, 6–10 → ≤ ~1 Mbps uplink, e.g.
-      640×360@15). Lands in `uplink.ts` **after** the D2 split.
+      640×360@15). Lands in the uplink half of `moq.ts` (the D2 split
+      kept the uplink with the call session; `buildVideo`/
+      `startStatsPoll`/allocator are where the budget attaches).
 - [ ] **P1.5 / B4** Stash-and-apply `call_start` re-syncs during
       "joining" (apply on transition to "in-call").
 - [ ] **P1.6** N-way validation: extend `moq3.js` to N participants
@@ -207,8 +218,8 @@ identity can cross origins via URL params, no auth-model change.
 - [ ] **P2.4** Decision record in `docs/arch/decisions.md` (sharding model,
       identity per map by design, tripwires = per-room p99 tick + user
       gauge) + ops note on sizing vs ~150 Mbps/10-call egress.
-- [ ] **P2.5** D2 split of `client/src/call/moq.ts` (uplink/downlink/sync/
-      adaptive) — **before** P1.3.
+- [x] **P2.5** D2 split of `client/src/call/moq.ts` — **before** P1.3.
+      Done in `ae6a810` + `f5a8d30` (see D2).
 - [ ] **P2.6** D1: upstream the three client-library patches (non-dropping
       pump, display/format clear-guard, `#f` delay-read removal); track
       h3/quinn upgrade for `set_priority` + negotiated datagram size (D6).
@@ -229,10 +240,49 @@ identity can cross origins via URL params, no auth-model change.
 P0 → P1.1/P1.2/P1.4 (server caps + metrics) → P2.5 (D2 split) → P1.3
 (client threshold + encode budget) → P1.5/P1.6 → P2.1–P2.4 → P2.6.
 Cap-first: the targets are *safe* before they're *comfortable*; metrics land
-before sharding prep so the tripwires exist when needed.
+before sharding prep so the tripwires exist when needed. **Status: P0 +
+P1 server side + P2.5 done; next is P1.3 (client threshold + encode
+budget).**
+
+### P1 follow-up debt (discovered during P2.5)
+
+- **Zone-call re-creation flap.** A zone call that drops to one
+  participant ends (`leave_call`'s `last_left` rule) even while the zone
+  still has occupants; the zone then recreates with an arbitrary pair of
+  the remaining occupants (HashMap order). The remaining admitted user
+  experiences a CallEnd + CallStart churn and does not keep their seat.
+  Pre-cap this was unreachable (everyone in the zone was admitted); the
+  P1.1 cap made it live. Fix direction: a zone call keeps its seat while
+  the zone has ≥ 2 occupants and lets `bubble_joins` refill the freed
+  slot in the same tick. Surfaced by the flaky
+  `zone_call_respects_the_call_cap` (test fixed in `4c89043` to assert
+  only what the cap guarantees: some bystander admitted, roster of 2,
+  leaver out).
 
 ## Progress log
 
+- **2026-07-08 (cont. 4)** — D2 split done in `ae6a810` + `f5a8d30`:
+  `client/src/call/moq.ts` 1901 → 754 lines; new `types.ts` (211: shared
+  types + the C14 window-hook declarations, re-exported from `moq.ts` so
+  existing imports keep working) and `downlink.ts` (1049: the
+  `DownlinkManager` owns the per-participant watch pipelines, the 1 Hz
+  stall watchdog, the adaptive audio delay, the audio-graph
+  wiring/teardown, the e2e recorder and hook refresh). The move was
+  mechanical: all 21 moved methods verified byte-verbatim against the
+  original (modulo 4 renames — `addParticipant`→`add` etc. — and 2 doc
+  references); `MoqCall` keeps the session + uplink and delegates the six
+  roster methods. Two wiring notes: the level poll and the e2e hook timer
+  now start in the manager's constructor (they iterate an empty downlink
+  map until the first participant — no observable change), and `stop()`
+  tears downlinks before the uplink, as before. Verification: tsc + lint
+  + 28 unit tests, plus the **full moq.js e2e suite green** on a
+  throwaway server (e2e client built into `dist-e2e`, served via
+  `--static-dir` on 9443 — the user's `just dev` on 8443 never touched).
+  While re-running `just ci` the flaky `zone_call_respects_the_call_cap`
+  failed (3 of 6 runs, zero server changes that session): the zone-call
+  re-creation flap (see P1 follow-up debt) made the specific-bystander
+  assertion non-deterministic; `4c89043` rewrites it to assert only what
+  the cap guarantees — deterministic over 20 runs, `just ci` green.
 - **2026-07-08 (cont. 3)** — P1.4 done in `6573152`: tick histogram with
   edges 1/10/100/500 ms/1 s (a healthy tick is well under 1 ms), per-room
   user gauge, call-seats gauge. Two bugs caught by the new unit test: the
