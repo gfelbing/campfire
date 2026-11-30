@@ -19,6 +19,9 @@ export interface MoqCallOpts {
   room: string;
   /** The local media to publish (the manager's `localStream`). */
   stream: MediaStream;
+  /** Call roster size at start (us included): the uplink budget tier is
+   *  chosen from it at encoder build time (P1.3, budget.ts). */
+  participants?: number;
   /** Log lines for the call UI. */
   onLog: (text: string) => void;
   /** A participant's audio level (0-255 average of the frequency bins,

@@ -17,10 +17,12 @@ import type { UserBrief } from "../net/types";
 import { MoqCall, type DownlinkStatus, type DownlinkView } from "./moq";
 import { getLocalMedia, getScreenMedia, loadMediaPrefs, saveMediaPrefs, type MediaPrefs } from "./media";
 
-/** Participant count at which the call degrades to voice-only (docs/ops/maps.md:
- *  "9+"; the done-when's "engages at 10" is satisfied, the 📷 button
- *  overrides back to video). */
-const VOICE_ONLY_AT = 9;
+/** Participant count at which the call degrades to voice-only. The server
+ *  admits at most CALL_CAP = 10, so this is "a full call goes voice": the
+ *  biggest calls — where every receiver aggregates nine uplinks — bound
+ *  egress by design (docs/arch/protocol.md "Limits"). The 📷 button
+ *  overrides back to video. */
+const VOICE_ONLY_AT = 10;
 
 export type CallPhase =
   | { p: "idle" }
@@ -752,6 +754,9 @@ export class CallManager {
       name,
       room: this.room,
       stream: this.localStream,
+      // The uplink budget tier is picked from this at encoder build time
+      // (P1.3, budget.ts) — the call will not retune it live.
+      participants: this.roster.length,
       onLog: (t) => this.hooks.onLog(t),
       onLevel: (id, level) => this.hooks.onPeerLevel(id, level),
       onDownlinkChange: () => this.pushPeers(),
@@ -828,7 +833,7 @@ export class CallManager {
     }
   }
 
-  /** docs/ops/maps.md: at 9+ participants degrade to voice-only (camera off).
+  /** At a full call (10 participants) degrade to voice-only (camera off).
    *  The 📷 button overrides back to video. */
   private maybeAutoVoiceOnly(): void {
     const total = this.roster.length; // includes us

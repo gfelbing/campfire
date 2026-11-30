@@ -79,7 +79,10 @@ server in the 50 ms tick.
   later joins get `room_full`) and each call at `--call-cap` participants
   (default 10): over-cap users stay bystanders and are re-admitted when a
   slot frees (the one-join-per-tick rule already trickle-paces it).
-  Voice-only degradation at 9+ participants is UI-enforced;
+  Voice-only degradation engages at a full call (10 participants) and is
+  UI-enforced; the encode budget additionally halves fps + bitrate for
+  calls of 6+ (chosen at encoder build, never retuned live —
+  `client/src/call/budget.ts`);
   `call_mute`/`call_screen` are presence only, the media track catalog follows
   the MoQ session ([`moq-sfu.md`](moq-sfu.md)).
 

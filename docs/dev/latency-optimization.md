@@ -239,9 +239,11 @@ out of the hot path; packet-rate ceiling before queue growth rises.
 - **Step 3 — done** (`tls.rs`): BBR congestion controller. Flow-control windows were
   verified against quinn 0.11.19 defaults (connection receive unbounded, stream
   1.25 MiB, send 8 × stream) and left untouched; `send_fairness` is already on.
-- **Step 4 — partially done** (`client/src/call/moq.ts`): hard `maxBitrate` caps
-  (1.5 Mbps camera, 800 kbps screen). The camera keyframe interval stays at 1 s
-  (2 s would risk the T7 fast-start budget). Datagram-delivered audio is blocked:
+- **Step 4 — partially done** (`client/src/call/moq.ts`): hard `maxBitrate`
+  caps (0.5 Mbps camera, 800 kbps screen, 2 s camera keyframes — the 0.0.29
+  tile-sized rendition; calls of 6+ participants build at half fps and
+  bitrate, `client/src/call/budget.ts`). Datagram-delivered audio is
+  blocked:
   neither `@moq/watch` nor `@moq/publish` touches datagrams, and the SFU only
   relays what publishers send — both ends would need patched client libs. Epic.
 - **Step 5 — done** (`h3wt.rs`): stream-level errors log at debug, connection-level

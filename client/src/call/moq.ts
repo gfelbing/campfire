@@ -29,6 +29,7 @@ import * as Net from "@moq/net";
 import * as Publish from "@moq/publish";
 import { Signal } from "@moq/signals";
 import { DownlinkManager } from "./downlink";
+import { videoBudget, type VideoBudget } from "./budget";
 
 import type {
   MoqCallOpts,
@@ -60,11 +61,6 @@ function setHook(patch: Partial<MoqDebugInfo>): void {
     ...patch,
   };
 }
-
-/// Encoded-camera pacing: the frame scaler below and the encoder config
-/// must agree (same frame rate; the scaler targets exactly the size the
-/// encoder derives for any source under `maxPixels`).
-const VIDEO_FPS = 20;
 
 /** The video encoder's pixel budget: 320x240 by design (one tile-sized
  *  rendition for everyone, loss-reordering §5), overridable by the e2e
@@ -121,6 +117,7 @@ function encodeSize(
 function scaledVideoSource(
   frames: ReadableStream<VideoFrame>,
   size: { width: number; height: number },
+  fps: number,
 ): Publish.Video.FrameSource {
   let canvas: OffscreenCanvas | null = null;
   frames = frames.pipeThrough(
@@ -149,13 +146,22 @@ function scaledVideoSource(
       },
     }),
   );
-  return { frames, frameRate: VIDEO_FPS };
+  return { frames, frameRate: fps };
 }
 
 /** A live call session: the MoQ connection plus both media directions. */
 export class MoqCall {
   /** The negotiated wire version ("" until the session is established). */
   version = "";
+
+  /** Roster size (us included) — the uplink budget tier (P1.3, budget.ts)
+   *  is read from it at encoder-build time (start, screen share); the
+   *  manager keeps it current via add/removeParticipant. */
+  private rosterSize = 1;
+  /** The budget the camera encoder was built with: its frame rate is the
+   *  one every camera source on this call paces at (swap, test frames),
+   *  whatever the roster does afterwards. */
+  private cameraBudget: VideoBudget | null = null;
 
   private session: MoqSession | null = null;
   private origin: Net.Origin.Producer | null = null;
@@ -295,6 +301,7 @@ export class MoqCall {
       });
       call.broadcast = broadcast;
 
+      call.rosterSize = opts.participants ?? 1;
       const video = opts.stream.getVideoTracks()[0];
       const audio = opts.stream.getAudioTracks()[0];
       if (video) {
@@ -334,6 +341,11 @@ export class MoqCall {
    *  silently change rendition settings. */
   private buildVideo(track: MediaStreamTrack): void {
     if (!this.broadcast) return;
+    // Participant-adaptive budget (P1.3, budget.ts): fixed for the whole
+    // call — the camera encoder is never rebuilt, and a live retune is
+    // catalog churn (see the NOTE below).
+    const budget = videoBudget(this.rosterSize);
+    this.cameraBudget = budget;
     // Fixed encode geometry for the whole call: the FIRST camera's size,
     // capped exactly the way the encoder caps any source (encodeSize —
     // maxPixels, 16-aligned). Every camera (the first included) is scaled
@@ -350,7 +362,11 @@ export class MoqCall {
     this.videoSize = size;
     const source = new Signal(
       size
-        ? scaledVideoSource(new MediaStreamTrackProcessor({ track }).readable, size)
+        ? scaledVideoSource(
+            new MediaStreamTrackProcessor({ track }).readable,
+            size,
+            budget.frameRate,
+          )
         : (track as Publish.Video.StreamTrack),
     );
     this.videoSource = source;
@@ -377,9 +393,11 @@ export class MoqCall {
         // with (latency-optimization §9.2), and the 2 s keyframes halve
         // the per-second full-frame flights that stall the audio
         // streams. The e2e harness can override maxPixels (320x240).
+        // frameRate/maxBitrate are the build-time budget tier (budget.ts):
+        // the scaler above paces at the same fps.
         maxPixels: videoMaxPixels(),
-        frameRate: VIDEO_FPS,
-        maxBitrate: 500_000,
+        frameRate: budget.frameRate,
+        maxBitrate: budget.camera,
         keyframeInterval: Net.Time.Milli(2000),
       },
     });
@@ -468,13 +486,19 @@ export class MoqCall {
    *  receiver rebuild its decoder pipeline mid-call — the real-device
    *  half of the same bug. */
   swapVideo(track: MediaStreamTrack, on: boolean): void {
-    if (this.videoSource && this.videoCapture) {
+    if (this.videoSource && this.videoCapture && this.cameraBudget) {
       // Scale the new camera onto the call's fixed encode geometry — the
-      // encoder cannot tell a device switch happened (swap comment).
+      // encoder cannot tell a device switch happened (swap comment) — at
+      // the call's built frame rate (the encoder's config, not today's
+      // roster).
       const size = this.videoSize;
       this.videoSource.set(
         size
-          ? scaledVideoSource(new MediaStreamTrackProcessor({ track }).readable, size)
+          ? scaledVideoSource(
+              new MediaStreamTrackProcessor({ track }).readable,
+              size,
+              this.cameraBudget.frameRate,
+            )
           : (track as Publish.Video.StreamTrack),
       );
     } else {
@@ -506,7 +530,7 @@ export class MoqCall {
    *  no camera uplink to swap. A later `swapVideo` (switching back to a
    *  real camera) cancels the pump via the stream's cancel hook. */
   testSwapFrames(width: number, height: number): boolean {
-    if (!this.videoSource || !this.videoSize) return false;
+    if (!this.videoSource || !this.videoSize || !this.cameraBudget) return false;
     const canvas = new OffscreenCanvas(width, height);
     const ctx = canvas.getContext("2d");
     if (!ctx) return false;
@@ -530,7 +554,9 @@ export class MoqCall {
       cancel: () => window.clearTimeout(timer),
     });
     this.framePumpCancel?.();
-    this.videoSource.set(scaledVideoSource(pump, this.videoSize));
+    this.videoSource.set(
+      scaledVideoSource(pump, this.videoSize, this.cameraBudget.frameRate),
+    );
     this.framePumpCancel = () => window.clearTimeout(timer);
     return true;
   }
@@ -659,8 +685,9 @@ export class MoqCall {
         // auto-sizing and the bandwidth grant have a ceiling.
         frameRate: 15,
         // Bitrate cap, same rationale as the camera's (a screen burst
-        // must not eat the shared window the audio streams need).
-        maxBitrate: 800_000,
+        // must not eat the shared window the audio streams need); the
+        // cap itself is the build-time budget tier (budget.ts).
+        maxBitrate: videoBudget(this.rosterSize).screen,
       },
     });
   }
@@ -723,11 +750,13 @@ export class MoqCall {
   /** Create (or reuse) the downlink pipeline for a participant (the
    *  downlink side, downlink.ts). */
   addParticipant(id: string): DownlinkView {
+    this.rosterSize++;
     return this.downlinkMgr!.add(id);
   }
 
   /** Remove a participant's downlink (they left the call). */
   removeParticipant(id: string): void {
+    this.rosterSize = Math.max(1, this.rosterSize - 1);
     this.downlinkMgr!.remove(id);
   }
 
