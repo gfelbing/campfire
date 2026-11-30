@@ -13,7 +13,7 @@
 
 # Pinned to rust-toolchain.toml (the rust:* images honor it via rustup, but
 # a valid base tag is a hard requirement — `rust:1-slim` does not exist).
-FROM rust:1.100.1-slim AS build
+FROM rust:1.100-slim AS build
 # Node 26 from NodeSource (matches CI's node-version): the Debian apt
 # node (20.x) is below vitest's engine requirement and npm warns EBADENGINE
 # for the whole install.
