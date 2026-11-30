@@ -4,6 +4,22 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.28] — 2026-11-30
+
+The raw-mic release: the custom noise-cancellation gate is gone — the
+microphone is published as captured, with only the browser's stock
+processing in the path.
+
+### Removed
+
+- The uplink noise gate (the "Noise cancellation" menu item) is dropped
+  together with its AudioWorklet graph, its `noiseSuppression` media
+  preference, and the mic dropdown's check row. The raw capture track is
+  published directly, so mute now rides `track.enabled` straight to the
+  encoder; `echoCancellation`, `autoGainControl`, and the browser's own
+  noise suppression remain at their defaults. Stored preferences from
+  older builds are ignored gracefully.
+
 ## [0.0.27] — 2026-11-30
 
 The steady-speaking release: local and remote speaking outlines stop
