@@ -69,6 +69,8 @@ export interface CallUiHooks {
   onPhase: (phase: CallPhase) => void;
   /** Local media acquired (for the PiP video) or released. */
   onLocalStream: (stream: MediaStream | null) => void;
+  /** Our raw-mic level (0-255 average, 10 Hz; the local speaking pulse). */
+  onLocalLevel: (level: number) => void;
   /** Full roster of remote participants (grid rebuild/update). */
   onPeers: (peers: PeerView[]) => void;
   /** A peer's audio level (0-255 average, 10 Hz; the "speaking" pulse). */
@@ -135,6 +137,14 @@ export class CallManager {
   /** The uplink noise-gate chain (null: the gate could not load — the
    *  raw track rides straight through). */
   private denoiser: Denoiser | null = null;
+  /** One mic graph per call, shared by the gate and the raw-mic level tap.
+   *  Reusing it across device changes avoids device-graph clicks and
+   *  camera-only stream updates never rebuild it. */
+  private micContext: AudioContext | null = null;
+  private micMeterSource: MediaStreamAudioSourceNode | null = null;
+  private micMeter: AnalyserNode | null = null;
+  private micMeterData: Uint8Array<ArrayBuffer> | null = null;
+  private localLevelTimer: number | null = null;
   /** The one MoQ session for the current call (uplink + downlinks). */
   private moq: MoqCall | null = null;
   /** Monotonic guard for in-flight session starts (a reset must not let a
@@ -443,6 +453,57 @@ export class CallManager {
 
   // --- internals ------------------------------------------------------------
 
+  /** Tap the RAW mic for the local speaking pulse. The analyser lives in
+   *  the same context as the denoiser: no second capture graph, no output
+   *  connection, and mute still reads as silence because it disables the
+   *  raw track. Reconnect only when the mic itself changes. */
+  private wireMicMeter(raw: MediaStreamTrack): void {
+    let ctx = this.micContext;
+    if (!ctx) {
+      ctx = new AudioContext({ latencyHint: "interactive", sampleRate: 48_000 });
+      this.micContext = ctx;
+    }
+    this.micMeterSource?.disconnect();
+    this.micMeter?.disconnect();
+    const source = ctx.createMediaStreamSource(new MediaStream([raw]));
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    source.connect(analyser);
+    this.micMeterSource = source;
+    this.micMeter = analyser;
+    this.micMeterData = new Uint8Array(analyser.frequencyBinCount);
+    void ctx.resume().catch(() => {});
+    if (this.localLevelTimer !== null) return;
+    this.localLevelTimer = window.setInterval(() => {
+      const meter = this.micMeter;
+      const data = this.micMeterData;
+      if (!meter || !data) return;
+      meter.getByteFrequencyData(data);
+      let sum = 0;
+      for (const value of data) sum += value;
+      this.hooks.onLocalLevel(sum / data.length);
+    }, 100);
+  }
+
+  /** Stop the level tap; the shared context is closed separately after
+   *  the denoiser has disconnected. */
+  private stopMicMeter(): void {
+    if (this.localLevelTimer !== null) {
+      window.clearInterval(this.localLevelTimer);
+      this.localLevelTimer = null;
+    }
+    try {
+      this.micMeterSource?.disconnect();
+      this.micMeter?.disconnect();
+    } catch {
+      // the context is already closing
+    }
+    this.micMeterSource = null;
+    this.micMeter = null;
+    this.micMeterData = null;
+    this.hooks.onLocalLevel(0);
+  }
+
   /** Acquire local media; log and return null on refusal. The 🎤/📷
    *  preferences (they may have been set before the call) gate the fresh
    *  tracks right away. */
@@ -464,9 +525,13 @@ export class CallManager {
     let processed: MediaStreamTrack | null = null;
     if (raw) {
       this.micRaw = raw;
+      this.wireMicMeter(raw);
       this.denoiser?.stop();
-      this.denoiser = await Denoiser.create(raw, this.mediaPrefs.noiseSuppression, (t) =>
-        this.hooks.onLog(t),
+      this.denoiser = await Denoiser.create(
+        raw,
+        this.mediaPrefs.noiseSuppression,
+        (t) => this.hooks.onLog(t),
+        this.micContext ?? undefined,
       );
       processed = this.denoiser?.track ?? null;
     }
@@ -545,10 +610,15 @@ export class CallManager {
     this.mediaPrefs.micId = deviceId;
     saveMediaPrefs(this.mediaPrefs);
     // Re-wrap the fresh raw track in the gate chain and swap the
-    // processed track into the stream the publisher sees.
+    // processed track into the stream the publisher sees. The shared mic
+    // context survives; only its source nodes are replaced.
+    this.wireMicMeter(track);
     this.denoiser?.stop();
-    this.denoiser = await Denoiser.create(track, this.mediaPrefs.noiseSuppression, (t) =>
-      this.hooks.onLog(t),
+    this.denoiser = await Denoiser.create(
+      track,
+      this.mediaPrefs.noiseSuppression,
+      (t) => this.hooks.onLog(t),
+      this.micContext ?? undefined,
     );
     const processed = this.denoiser?.track ?? track;
     this.micRaw = track;
@@ -823,6 +893,9 @@ export class CallManager {
     // releases the device and the AudioContext.
     this.denoiser?.stop();
     this.denoiser = null;
+    this.stopMicMeter();
+    if (this.micContext) void this.micContext.close().catch(() => {});
+    this.micContext = null;
     this.micRaw?.stop();
     this.micRaw = null;
     this.screenStream?.getTracks().forEach((t) => t.stop());

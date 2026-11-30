@@ -191,30 +191,39 @@ export class Denoiser {
   private readonly context: AudioContext;
   private readonly node: AudioWorkletNode;
   private readonly source: MediaStreamAudioSourceNode;
+  /** Whether `stop` owns and closes the context. The call manager shares
+   *  its mic context with the speaking meter and closes it on call leave. */
+  private readonly ownsContext: boolean;
 
   private constructor(
     context: AudioContext,
     node: AudioWorkletNode,
     source: MediaStreamAudioSourceNode,
     track: MediaStreamTrack,
+    ownsContext: boolean,
   ) {
     this.context = context;
     this.node = node;
     this.source = source;
     this.track = track;
+    this.ownsContext = ownsContext;
   }
 
-  /** Build the chain. Resolves `null` (and closes the context) when the
-   *  worklet cannot load — the caller keeps the raw track. */
+  /** Build the chain. Resolves `null` when the worklet cannot load (the
+   *  caller keeps the raw track); an internally created context is closed,
+   *  while a shared one is left for the manager's other mic nodes. */
   static async create(
     raw: MediaStreamTrack,
     enabled: boolean,
     onLog?: (text: string) => void,
+    sharedContext?: AudioContext,
   ): Promise<Denoiser | null> {
     // 48 kHz fixed: Opus's supported set excludes 44.1 kHz, so the
     // publish capture would resample the destination track's rate to
-    // 48 kHz anyway — do it once, here, in Web Audio.
-    const context = new AudioContext({ latencyHint: "interactive", sampleRate: 48_000 });
+    // 48 kHz anyway — do it once, here, in Web Audio. The manager passes
+    // its mic context so level metering needs no second device graph.
+    const ownsContext = sharedContext === undefined;
+    const context = sharedContext ?? new AudioContext({ latencyHint: "interactive", sampleRate: 48_000 });
     const url = URL.createObjectURL(
       new Blob([GATE_WORKLET_SOURCE], { type: "application/javascript" }),
     );
@@ -222,7 +231,7 @@ export class Denoiser {
       await context.audioWorklet.addModule(url);
     } catch (err) {
       onLog?.(`noise gate unavailable: ${String(err)}`);
-      void context.close().catch(() => {});
+      if (ownsContext) void context.close().catch(() => {});
       return null;
     }
 
@@ -244,7 +253,7 @@ export class Denoiser {
       onLog?.("noise gate produced no track");
       gate.disconnect();
       source.disconnect();
-      void context.close().catch(() => {});
+      if (ownsContext) void context.close().catch(() => {});
       return null;
     }
 
@@ -263,7 +272,7 @@ export class Denoiser {
     window.addEventListener("click", unlock);
     window.addEventListener("keydown", unlock);
 
-    return new Denoiser(context, gate, source, track);
+    return new Denoiser(context, gate, source, track, ownsContext);
   }
 
   /** Toggle the gate (the "Noise cancellation" item; the browser's own
@@ -280,6 +289,6 @@ export class Denoiser {
     } catch {
       // the context is already closing
     }
-    void this.context.close().catch(() => {});
+    if (this.ownsContext) void this.context.close().catch(() => {});
   }
 }

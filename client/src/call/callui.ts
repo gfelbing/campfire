@@ -12,6 +12,7 @@
 
 import type { CallPhase, DownlinkState, PeerView } from "./manager";
 import { iconNode } from "../ui/pixicons";
+import { SpeakingPulse } from "./speaking";
 
 export interface CallUiActions {
   onHangup(): void;
@@ -20,6 +21,8 @@ export interface CallUiActions {
 export interface CallUI {
   setPhase(phase: CallPhase): void;
   setLocalStream(stream: MediaStream | null): void;
+  /** Our raw-mic level (0-255 average, 10 Hz). */
+  setLocalLevel(level: number): void;
   /** Our camera toggled: the local PiP hides while off (a frozen last
    *  frame, like the remote tiles hide theirs). */
   setLocalVideo(on: boolean): void;
@@ -38,6 +41,7 @@ interface Tile {
   media: HTMLCanvasElement | null;
   nameEl: HTMLElement;
   stateEl: HTMLElement;
+  speaking: SpeakingPulse;
   /** Downlink latency label (video/audio e2e delays + transport RTT),
    *  live tiles only. */
   latencyEl: HTMLElement;
@@ -159,46 +163,9 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
   const localTile = root.querySelector<HTMLElement>(".theater-tile.local")!;
   const pip = root.querySelector<HTMLVideoElement>(".theater-pip")!;
 
-  // --- local speaking indicator -----------------------------------------
-  // The same "speaking" pulse the peer tiles get from their downlink
-  // analysers, driven by an analyser on our own mic instead. The PiP is
-  // muted (no local echo), so the stream must be tapped directly.
-  let selfAudio: { cleanup: () => void } | null = null;
-  function watchSelfAudio(stream: MediaStream | null): void {
-    selfAudio?.cleanup();
-    selfAudio = null;
-    if (!stream || stream.getAudioTracks().length === 0) return;
-    const ctx = new AudioContext();
-    const source = ctx.createMediaStreamSource(stream);
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 256;
-    source.connect(analyser);
-    const bins = new Uint8Array(analyser.frequencyBinCount);
-    const timer = window.setInterval(() => {
-      // Autoplay policy: a context created outside the direct gesture
-      // path starts suspended and reads zeros forever — resume it until
-      // it runs (the call join click has long passed by the first tick).
-      if (ctx.state === "suspended") {
-        void ctx.resume();
-        return;
-      }
-      analyser.getByteFrequencyData(bins);
-      let sum = 0;
-      for (const v of bins) sum += v;
-      const level = sum / bins.length;
-      // Same threshold as the peer tiles' pulse (callui.setPeerLevel).
-      // The class goes on the VIDEO element: the CSS rule is
-      // `.theater-tile video.speaking` (mirroring the canvases).
-      pip.classList.toggle("speaking", level > 24);
-    }, 100);
-    selfAudio = {
-      cleanup() {
-        window.clearInterval(timer);
-        pip.classList.remove("speaking");
-        void ctx.close();
-      },
-    };
-  }
+  // Local and remote levels share the same hysteresis; sampling itself
+  // lives in the manager's existing mic graph, not a UI AudioContext.
+  const selfSpeaking = new SpeakingPulse();
   const focus = root.querySelector<HTMLElement>(".theater-focus")!;
   const focusSlot = root.querySelector<HTMLElement>(".theater-focus-slot")!;
 
@@ -229,6 +196,7 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
       media: null,
       nameEl: el.querySelector<HTMLElement>(".tile-name")!,
       stateEl: el.querySelector<HTMLElement>(".tile-state")!,
+      speaking: new SpeakingPulse(),
       latencyEl: el.querySelector<HTMLElement>(".tile-latency")!,
       latencyVEl: el.querySelector<HTMLElement>(".tile-lat-v")!,
       latencyAEl: el.querySelector<HTMLElement>(".tile-lat-a")!,
@@ -390,7 +358,13 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
     },
     setLocalStream(stream) {
       pip.srcObject = stream;
-      watchSelfAudio(stream);
+      if (!stream) {
+        selfSpeaking.reset();
+        pip.classList.remove("speaking");
+      }
+    },
+    setLocalLevel(level) {
+      pip.classList.toggle("speaking", selfSpeaking.update(level, performance.now()));
     },
     setLocalVideo(on) {
       pip.classList.toggle("hidden", !on);
@@ -474,7 +448,9 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
       // Camera tiles only (the screen share carries no audio). The level
       // comes from the downlink's analyser (moq.ts), 10 Hz.
       const t = tiles.get(`${id}:cam`);
-      t?.media?.classList.toggle("speaking", level > 24);
+      if (t?.media) {
+        t.media.classList.toggle("speaking", t.speaking.update(level, performance.now()));
+      }
     },
   };
 }

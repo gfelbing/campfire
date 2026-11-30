@@ -418,6 +418,7 @@ async function main(): Promise<void> {
       sidebar.setBubbleVisible(ph.p === "in-call");
     },
     onLocalStream: (s) => callUI.setLocalStream(s),
+    onLocalLevel: (level) => callUI.setLocalLevel(level),
     onPeers: (ps) => callUI.setPeers(ps),
     onPeerLevel: (id, level) => callUI.setPeerLevel(id, level),
     onLocalMute: (a, v) => {
