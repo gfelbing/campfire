@@ -573,45 +573,85 @@ export class CallManager {
   }
 
   /** Switch the microphone mid-call: fresh track, swapped into the
-   *  stream and the publish pipeline (the encoder rebuilds on the same
-   *  broadcast — receivers' stall watchdog re-subscribes). The mute
-   *  state survives. */
-  async selectMic(deviceId: string): Promise<void> {
-    const track = await this.acquireTrack("audio", deviceId);
+   *  stream and the publish pipeline. The mute state survives. */
+  async selectMic(deviceId: string, label?: string): Promise<void> {
+    let track = await this.acquireTrack("audio", deviceId);
+    if (!track && deviceId !== "default") {
+      const retry = await this.retryFreshId("audio", label, deviceId);
+      if (retry) {
+        track = retry.track;
+        deviceId = retry.deviceId;
+      }
+    }
     if (!track) return;
+    // Defense in depth: with `exact` a mismatch means the browser did
+    // something unexpected — never swap to a different device than the
+    // one picked (the dropdown would lie). `default` is a virtual alias:
+    // settings report the resolved real device, so it can't be checked.
+    if (deviceId !== "default" && track.getSettings().deviceId !== deviceId) {
+      track.stop();
+      this.hooks.onLog(`microphone unavailable — kept the current one`);
+      return;
+    }
     this.mediaPrefs.micId = deviceId;
     saveMediaPrefs(this.mediaPrefs);
-    // Swap the fresh mic track into the stream and the publish pipeline
-    // (the encoder rebuilds on the same broadcast — receivers' stall
-    // watchdog re-subscribes). The shared mic graph survives; only its
-    // source node is replaced.
-    this.wireMicMeter(track);
-    this.micRaw = track;
+    // Swap the publish pipeline BEFORE stopping the old device: the
+    // capture's reader still holds the old track until the swap lands
+    // (a live source-signal set re-runs only the capture's pipeline —
+    // the broadcast's rendition and its net track keep their identity,
+    // so receivers' subscriptions never abort).
+    this.moq?.swapAudio(track);
     const [old] = this.localStream?.getAudioTracks() ?? [];
     for (const t of this.localStream?.getAudioTracks() ?? []) t.stop();
     this.localStream?.removeTrack(old);
     this.localStream?.addTrack(track);
     track.enabled = this.audioOn;
+    this.wireMicMeter(track);
+    this.micRaw = track;
     this.hooks.onLocalStream(this.localStream!);
-    this.moq?.swapAudio(track);
     this.hooks.onLog(`microphone switched: ${track.label || deviceId}`);
   }
 
   /** Switch the camera mid-call (see `selectMic`). The camera-off state
-   *  survives the swap (the new track is gated by the preference). */
-  async selectCamera(deviceId: string): Promise<void> {
-    const track = await this.acquireTrack("video", deviceId);
+   *  survives the swap (the uplink's gate is re-applied with the
+   *  preference). */
+  async selectCamera(deviceId: string, label?: string): Promise<void> {
+    let track = await this.acquireTrack("video", deviceId);
+    if (!track && deviceId !== "default") {
+      const retry = await this.retryFreshId("video", label, deviceId);
+      if (retry) {
+        track = retry.track;
+        deviceId = retry.deviceId;
+      }
+    }
     if (!track) return;
+    // Defense in depth (see `selectMic`): never swap to a device the
+    // browser didn't actually open. `default` uncheckable (alias).
+    if (deviceId !== "default" && track.getSettings().deviceId !== deviceId) {
+      track.stop();
+      this.hooks.onLog(`camera unavailable — kept the current one`);
+      return;
+    }
     this.mediaPrefs.cameraId = deviceId;
     saveMediaPrefs(this.mediaPrefs);
+    // Publish BEFORE stopping the old device (see selectMic): the new
+    // camera feeds the same uplink rendition — no catalog change, no
+    // re-announce, receivers' v/a subscriptions never abort.
+    this.moq?.swapVideo(track, this.videoOn);
     const [old] = this.localStream?.getVideoTracks() ?? [];
     for (const t of this.localStream?.getVideoTracks() ?? []) t.stop();
     this.localStream?.removeTrack(old);
     this.localStream?.addTrack(track);
     track.enabled = this.videoOn;
     this.hooks.onLocalStream(this.localStream!);
-    this.moq?.swapVideo(track, this.videoOn);
     this.hooks.onLog(`camera switched: ${track.label || deviceId}`);
+  }
+
+  /** E2e (debug builds): replace the camera uplink with synthetic frames
+   *  of `width × height` (a different native geometry), routed through
+   *  the same fixed-geometry scaler (see moq.testSwapFrames). */
+  testSwapFrames(width: number, height: number): void {
+    this.moq?.testSwapFrames(width, height);
   }
 
   /** Acquire a single replacement track of `kind` from `deviceId`
@@ -622,18 +662,28 @@ export class CallManager {
     deviceId: string,
   ): Promise<MediaStreamTrack | null> {
     try {
+      // `exact` for concrete devices: with `ideal`, a stale or busy device
+      // id makes gUM silently hand back the default camera — the user picks
+      // "the Android cam" and the laptop one keeps broadcasting. Fail loudly
+      // instead (a stale id is re-resolved by `retryFreshId`); `default`
+      // stays `ideal` (it's a virtual alias, not a real device).
+      // Sizes are `ideal` only, no `max`: some cameras (phone cams over
+      // ADB-UVC) expose no small modes, and a hard cap would fail the whole
+      // acquisition — the call's fixed-geometry scaler caps any size.
+      const device =
+        deviceId === "default" ? { ideal: "default" } : { exact: deviceId };
       const stream = await navigator.mediaDevices.getUserMedia({
         [kind]: kind === "audio"
           ? {
               echoCancellation: true,
               autoGainControl: true,
-              deviceId: { ideal: deviceId },
+              deviceId: device,
             }
           : {
-              width: { ideal: 800, max: 800 },
-              height: { ideal: 600, max: 600 },
-              frameRate: { ideal: 30, max: 30 },
-              deviceId: { ideal: deviceId },
+              width: { ideal: 800 },
+              height: { ideal: 600 },
+              frameRate: { ideal: 30 },
+              deviceId: device,
             },
       });
       return kind === "audio"
@@ -643,6 +693,28 @@ export class CallManager {
       this.hooks.onLog(`cannot switch ${kind}: ${String(err)}`);
       return null;
     }
+  }
+
+  /**
+   * Menu ids come from a `listMediaDevices` snapshot; if the device
+   * re-enumerated since (replug, ADB-cam restart), the picked id is stale
+   * and the `exact` acquisition fails. Match the same device by label in a
+   * fresh enumeration and retry under its current id. Returns the track +
+   * the id that actually opened, or null.
+   */
+  private async retryFreshId(
+    kind: "audio" | "video",
+    label: string | undefined,
+    deviceId: string,
+  ): Promise<{ track: MediaStreamTrack; deviceId: string } | null> {
+    if (!label) return null;
+    const fresh = await this.listMediaDevices();
+    const pool = kind === "audio" ? fresh.mics : fresh.cams;
+    const now = pool.find((d) => d.label === label);
+    if (!now || now.deviceId === deviceId) return null;
+    this.hooks.onLog(`${kind} device re-enumerated — using its new id`);
+    const track = await this.acquireTrack(kind, now.deviceId);
+    return track ? { track, deviceId: now.deviceId } : null;
   }
 
   /** The current preferences snapshot (the dropdown menus' state). */

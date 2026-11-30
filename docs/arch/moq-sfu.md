@@ -147,6 +147,22 @@ subscribe a/v/s of every peer ◄───────────────�
   while a subscriber is attached, and the encoders encode only then: a
   participant nobody is watching announces the broadcast but ships no
   objects.
+- **Device switches are invisible to the transport.** A mid-call mic or
+  camera change must not mutate the catalog: a catalog change re-announces
+  the hang, the SFU aborts the publish streams, and on real hardware the
+  encoder re-probe can wedge the call. So `swapVideo`/`swapAudio` only
+  re-point the capture's source Signal (the pipeline swap happens before
+  the old device's tracks are stopped), and two stabilizers keep the
+  encoder's config constant: every camera frame is drawn through a
+  fixed-geometry 2d canvas — the call's encode size, fixed at join from
+  the first camera (`encodeSize`-capped), different-size cameras
+  letterboxed onto black — which also canonicalizes the pixel format
+  (BGRA; a copy would pass I420 through and flip the encoder's input
+  format mid-call), and the audio capture's format is pinned to 48 kHz
+  mono. Two library patches accompany this: the video/audio captures only
+  clear their outputs when a source is *removed*, not swapped
+  (`third_party/moq-publish/patch.mjs`), otherwise even a no-op switch
+  drops the rendition for a frame.
 - **Downlinks are composed, not `Player`'d.** One pipeline per participant:
   `Watch.Broadcast {announced: true}` → `Watch.Sync {delay: "auto"}` →
   `Watch.Video.Source/Decoder/Renderer` for the camera canvas and the screen

@@ -21,6 +21,13 @@ declare global {
   interface Window {
     /** id → { name, x, y } — current tile position of every user (e2e). */
     __campfire_users?: Record<string, { name: string; x: number; y: number }>;
+    /** Force a mid-call mic switch (e2e step 8b): the dropdown's device
+     *  pick is a UI no-op when the only device is already current
+     *  (headless has one fake device per kind), so the harness drives
+     *  the swap through here. Stripped from the production bundle. */
+    __campfire_select_mic?: (id: string) => void;
+    __campfire_select_camera?: (id: string) => void;
+    __campfire_test_video_swap?: (width: number, height: number) => void;
   }
 }
 
@@ -472,10 +479,24 @@ async function main(): Promise<void> {
     onToggleCamera: () => manager.toggleCamera(),
     onToggleScreen: () => manager.toggleScreen(),
     onListMediaDevices: () => manager.listMediaDevices(),
-    onSelectMic: (id) => void manager.selectMic(id),
-    onSelectCamera: (id) => void manager.selectCamera(id),
+    onSelectMic: (id, label) => void manager.selectMic(id, label),
+    onSelectCamera: (id, label) => void manager.selectCamera(id, label),
   });
   header.setMute(true, true);
+  // E2e hook (tools/e2e/moq.js step 8b): force the mid-call device swap
+  // the dropdown cannot trigger with a single device (the picked device
+  // is always current). Only in the `build:e2e` client.
+  if (__CAMPFIRE_DEBUG__) {
+    window.__campfire_select_mic = (id: string) => void manager.selectMic(id);
+    window.__campfire_select_camera = (id: string) => void manager.selectCamera(id);
+    // E2e hook (tools/e2e/moq.js step 8c): replace the camera source with
+    // synthetic frames of a different geometry, routed through the same
+    // fixed-geometry scaler — a deterministic differing-resolution
+    // device switch (the fake headless camera cannot be constrained to
+    // another size).
+    window.__campfire_test_video_swap = (width: number, height: number) =>
+      void manager.testSwapFrames(width, height);
+  }
 
   // Auto-away (issues.md #1): when the tab/window loses focus with no
   // active call and `online` status, switch to `away` — flagged as

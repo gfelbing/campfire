@@ -4,3 +4,11 @@ declare module "*.svg?raw" {
   const content: string;
   export default content;
 }
+
+// Camera frames as a readable stream (Chrome's capture pipeline). Only the
+// constructor form campfire uses is declared: `client/src/call/moq.ts`
+// re-stamps the frames onto the wall-clock epoch that its `FrameSource`
+// contract requires (a raw processor stamps capture time instead).
+declare let MediaStreamTrackProcessor: {
+  new (init: { track: MediaStreamTrack }): { readable: ReadableStream<VideoFrame> };
+};

@@ -155,6 +155,15 @@ const AUDIO_DRIFT_MAX_MS = 300;
 // playout-based, the environment's transport lag cancels out.
 const AV_OFFSET_MAX_MS = 500;
 
+/** Publish-abort symptom lines (`publish error: … aborted by the remote
+ *  server`), collected from both pages' consoles: a mid-call catalog
+ *  change makes the SFU cancel the uplink streams, and the publisher's
+ *  connect re-anchors them. Transient churn that RECOVERS is still a
+ *  failure for this harness — the device-switch steps (8b/8c) must not
+ *  produce any at all (any catalog-identity churn does; see
+ *  client/src/call/moq.ts `scaledVideoSource`). */
+const publishAborts = { A: [], B: [] };
+
 /** Synthesize a static 2-frame 320×240 I420 y4m for the fake *video*
  *  device (`--use-file-for-fake-video-capture`): Chromium's generated
  *  fake device renders animated content in the browser process and, at
@@ -386,6 +395,61 @@ function rssKb() {
 /** `window.__campfire_moq` (the session debug hook), or undefined. */
 const moqHook = (page) => page.evaluate(() => window.__campfire_moq);
 
+/** The uplink catalog snapshot (debug builds only): what the hang
+ *  advertises for the camera/mic renditions. A device switch must not
+ *  move it — that's the churn the SFU reacts to (see the step-8b/8c
+ *  assertions below). Returns just the codec/description/dimensions so
+ *  a plain deep-compare catches every identity-relevant change. */
+const uplinkCat = async (page) => {
+  const h = await moqHook(page);
+  return h?.cat ?? null;
+};
+/** Publish-aborts accumulated on the SWAPPING page only: B's own
+ *  media-control toggles (step 8's camera off/on) legitimately churn and
+ *  re-anchor B's own uplink streams — those must not fail A's switch
+ *  assertions. */
+const assertNoAborts = (page, base, what) => {
+  const now = publishAborts[page].length;
+  if (now !== base) {
+    throw new Error(
+      `publish streams aborted during ${what}:\n  ${publishAborts[page].slice(base).join("\n  ")}`,
+    );
+  }
+};
+/** Project a catalog to its structural fields only: `jitter` / `stalled`
+ *  / `delay` are live stats the library refreshes continuously, and
+ *  comparing the whole entries makes the assertion flaky. What a device
+ *  swap must not change is the codec, its description (SPS / Opus
+ *  header), the coded dimensions, the sample rate and channel count, the
+ *  framerate and the bitrate. */
+const catStructure = (cat) =>
+  cat && {
+    v: cat.v && {
+      codec: cat.v.codec,
+      codedWidth: cat.v.codedWidth,
+      codedHeight: cat.v.codedHeight,
+      description: cat.v.description,
+      framerate: cat.v.framerate,
+      bitrate: cat.v.bitrate,
+    },
+    a: cat.a && {
+      codec: cat.a.codec,
+      sampleRate: cat.a.sampleRate,
+      numberOfChannels: cat.a.numberOfChannels,
+      description: cat.a.description,
+      bitrate: cat.a.bitrate,
+    },
+  };
+const assertCatUnchanged = (before, after, what) => {
+  const b = catStructure(before);
+  const a = catStructure(after);
+  if (JSON.stringify(b) !== JSON.stringify(a)) {
+    throw new Error(
+      `uplink catalog changed during ${what}:\n  before: ${JSON.stringify(b)}\n  after:  ${JSON.stringify(a)}`,
+    );
+  }
+};
+
 /** Does the presence row of `name` carry the 🎧 in-call badge? */
 const badgeFor = (page, name) =>
   page.evaluate((needle) => {
@@ -551,7 +615,17 @@ async function assertDownlinkLive(page, label, timeoutMs) {
       });
       page.on("console", (msg) => {
         const text = msg.text();
-        if (text.startsWith("[encdiag]") || text.startsWith("[mediamenu]") || text.startsWith("[enumdiag]")) {
+        if (
+          text.startsWith("[encdiag]") ||
+          text.startsWith("[mediamenu]") ||
+          text.startsWith("[enumdiag]") ||
+          // Publish-abort symptom (see publishAborts): collect it, then
+          // surface it.
+          (/\bpublish error\b/i.test(text) &&
+            (publishAborts[label]?.push(text), true)) ||
+          text.startsWith("[moq") ||
+          text.startsWith("[campfire")
+        ) {
           console.log(`page${label}: ${text}`);
         }
       });
@@ -1259,10 +1333,52 @@ async function assertDownlinkLive(page, label, timeoutMs) {
     if (micItems.length < 1) {
       throw new Error(`mic dropdown has no device entries: ${JSON.stringify(micItems)}`);
     }
+    const micDeviceIds = await pageA.evaluate(() =>
+      navigator.mediaDevices
+        .enumerateDevices()
+        .then((ds) => ds.filter((d) => d.kind === "audioinput").map((d) => d.deviceId)),
+    );
+    if (micDeviceIds.length < 1) {
+      throw new Error("no microphone device ids to force a switch with");
+    }
+    // Mic REAL pick (second device — the headless fake mics differ only
+    // in id, not in format): a genuine acquireTrack → swap, the audio
+    // uplink must keep delivering with the catalog byte-identical (the
+    // capture's format is pinned to 48 kHz mono in moq.buildAudio). The
+    // UI pick is a no-op UI click when the device is already current, so
+    // the swap is forced through the debug hook.
+    const audioBase = (await soleDown(pageB))?.audioBytes ?? 0;
+    const aborts0 = publishAborts.A.length;
+    const audioCatBefore = await uplinkCat(pageA);
+    await pageA.evaluate(
+      (id) => window.__campfire_select_mic?.(id),
+      micDeviceIds[1],
+    );
+    await waitUntil(
+      async () => {
+        const d = await soleDown(pageB);
+        return d && d.audioBytes >= audioBase + 5000;
+      },
+      "audio delivery alive after mic no-op switch",
+      30_000,
+    );
+    assertCatUnchanged(audioCatBefore, await uplinkCat(pageA), "mic switch");
+    assertNoAborts("A", aborts0, "mic switch");
     // Camera dropdown: enumerate + no-op pick (one device headless).
     await pageA.$eval("#cam-menu-btn", (el) => el.click());
+    let camPolls = 0;
     await waitUntil(
-      async () => pageA.evaluate(() => document.querySelector("#cam-menu")?.children.length ?? 0) > 0,
+      async () => {
+        camPolls++;
+        const st = await pageA.evaluate(() => ({
+          h: document.querySelector("#cam-menu")?.classList.contains("hidden"),
+          n: document.querySelector("#cam-menu")?.children.length,
+          btn: document.querySelector("#cam-menu-btn")?.getAttribute("aria-expanded"),
+          html: document.querySelector("#cam-menu")?.innerHTML?.slice(0, 150) ?? "",
+        }));
+        if (camPolls % 8 === 1) console.log(`   cam menu state: ${JSON.stringify(st)}`);
+        return (st?.n ?? 0) > 0;
+      },
       "camera dropdown populated",
       10_000,
     );
@@ -1273,19 +1389,104 @@ async function assertDownlinkLive(page, label, timeoutMs) {
     if (camItems.length < 1) {
       throw new Error("camera dropdown has no device entries");
     }
-    await pageA.$eval("#cam-menu .media-item", (el) => el.click());
-    await sleep(1500);
-    // The picked device is the same one: the video track survives the
-    // swap (a new track replaced it) and delivery keeps flowing.
+    const camDeviceIds = await pageA.evaluate(() =>
+      navigator.mediaDevices
+        .enumerateDevices()
+        .then((ds) => ds.filter((d) => d.kind === "videoinput").map((d) => d.deviceId)),
+    );
+    if (camDeviceIds.length < 1) {
+      throw new Error("no camera device ids to force a switch with");
+    }
+    // Camera no-op pick: the picked device is the same one, so video and
+    // audio must keep DELIVERING through the swap — counts must keep
+    // growing, not plateau. (A cumulative `frames >= 5` check cannot see
+    // a dead subscription: the camera swap used to abort every receiver's
+    // v/a subscriptions by re-registering the rendition's net track.)
+    const camBase = await soleDown(pageB);
+    const aborts1 = publishAborts.A.length;
+    const camCatBefore = await uplinkCat(pageA);
+    await pageA.evaluate(
+      (id) => window.__campfire_select_camera?.(id),
+      camDeviceIds[0],
+    );
     await waitUntil(
       async () => {
         const d = await soleDown(pageB);
-        return d && d.frames >= 5;
+        return (
+          d &&
+          d.frames >= (camBase?.frames ?? 0) + 5 &&
+          d.audioBytes >= (camBase?.audioBytes ?? 0) + 5000
+        );
       },
-      "video delivery alive after camera no-op switch",
+      "video + audio delivery alive after camera no-op switch",
       30_000,
     );
+    assertCatUnchanged(camCatBefore, await uplinkCat(pageA), "camera switch");
+    assertNoAborts("A", aborts1, "camera switch");
     console.log("   media controls ok");
+
+    // 8c: a switch to a DIFFERENT-GEOMETRY camera — what real hardware
+    // does (laptop 16:9 vs external 4:3). The headless fake camera is
+    // locked to its y4m's size (gUM constraints cannot move it), so the
+    // geometry change is driven synthetically: __campfire_test_video_swap
+    // replaces the camera source with synthetic frames of 640x360 (16:9,
+    // vs the call's 4:3 geometry) routed through the SAME fixed-geometry
+    // scaler (client/src/call/moq.ts). The scaler letterboxes them onto
+    // the call's encode size, so the catalog (codec/description/dims)
+    // must be byte-identical and the uplink streams must not abort —
+    // without the scaler, the encoder re-probes at the new dimensions,
+    // the catalog's description changes, receivers rebuild their decoder
+    // pipeline and the SFU cancels/re-anchors the publish streams (the
+    // local-hardware camera-switch bug). Then switch back to the real
+    // camera and assert delivery again.
+    {
+      const resBase = await soleDown(pageB);
+      const aborts2 = publishAborts.A.length;
+      const resCatBefore = await uplinkCat(pageA);
+      const swapped = await pageA.evaluate(() => {
+        window.__campfire_test_video_swap?.(640, 360);
+        return true;
+      });
+      await waitUntil(
+        async () => {
+          const d = await soleDown(pageB);
+          return (
+            d &&
+            d.frames >= (resBase?.frames ?? 0) + 20 &&
+            d.audioBytes >= (resBase?.audioBytes ?? 0) + 5000
+          );
+        },
+        "video + audio delivery alive after synthetic different-geometry camera swap",
+        45_000,
+      );
+      // The catalog must be byte-identical: the scaler letterboxes the
+      // new geometry onto the call's fixed encode size, so the codec,
+      // its description (SPS) and the dimensions never move.
+      assertCatUnchanged(resCatBefore, await uplinkCat(pageA), "different-geometry camera swap");
+      assertNoAborts("A", aborts2, "different-geometry camera swap");
+      // Back to the real camera: the pump's stream is cancelled and the
+      // scaler re-wraps the camera track — delivery must continue and
+      // the catalog must STILL be identical.
+      await pageA.evaluate(
+        (id) => window.__campfire_select_camera?.(id),
+        camDeviceIds[0],
+      );
+      const backBase = await soleDown(pageB);
+      await waitUntil(
+        async () => {
+          const d = await soleDown(pageB);
+          return (
+            d &&
+            d.frames >= (backBase?.frames ?? 0) + 10 &&
+            d.audioBytes >= (backBase?.audioBytes ?? 0) + 5000
+          );
+        },
+        "video + audio delivery alive after switching back to the camera",
+        45_000,
+      );
+      assertCatUnchanged(resCatBefore, await uplinkCat(pageA), "switch back to camera");
+      console.log(`   different-geometry swap ok (base frames ${resBase?.frames})`);
+    }
 
     console.log("9. tab refresh: A reloads, token re-join…");
     await pageA.reload({ waitUntil: "domcontentloaded" });

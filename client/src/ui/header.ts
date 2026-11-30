@@ -56,9 +56,11 @@ export interface HeaderOptions {
     micId?: string;
     camId?: string;
   }>;
-  /** The user picked a microphone / camera. */
-  onSelectMic: (deviceId: string) => void;
-  onSelectCamera: (deviceId: string) => void;
+  /** The user picked a microphone / camera. The label rides along so a
+   *  stale id (device re-enumerated since the menu was built) can be
+   *  re-resolved by label. */
+  onSelectMic: (deviceId: string, label: string) => void;
+  onSelectCamera: (deviceId: string, label: string) => void;
 }
 
 export interface HeaderUI {
@@ -159,7 +161,7 @@ export function createHeader(
           d.label || "Default microphone",
           d.deviceId === micId,
           "selected microphone",
-          () => opts.onSelectMic(d.deviceId),
+          () => opts.onSelectMic(d.deviceId, d.label),
         );
       }
       if (mics.length === 0) {
@@ -183,7 +185,7 @@ export function createHeader(
         d.label || "Default camera",
         d.deviceId === camId,
         "selected camera",
-        () => opts.onSelectCamera(d.deviceId),
+        () => opts.onSelectCamera(d.deviceId, d.label),
       );
     }
     if (cams.length === 0) {

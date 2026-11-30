@@ -50,8 +50,41 @@ const STOCK_FLUSH =
 const PATCHED_FLUSH =
 	"flush(e, t, n = performance.now() * 1e3) {\n\t\t// [campfire publish patch] Rate-limited + hysteretic estimate writes:\n\t\t// see the class comment. `this.#r` = last accepted write (µs).\n\t\tlet r = n - e, i = t.observe(r, n), a = this.#e.observe(r, n), o = Math.ceil((r - a) / 1e3), s = Math.ceil((a - i) / 1e3);\n\t\tif (o <= this.#t && s <= this.#n) return !1;\n\t\tif (n - this.#r < 1e6) return !1;\n\t\tif (o < this.#t * 1.25 && s < this.#n * 1.25) return !1;\n\t\tthis.#t = Math.max(this.#t, o), this.#n = Math.max(this.#n, s), this.#r = n;\n\t\treturn !0;\n\t}";
 const STOCK_FIELDS = "#e = new ae();\n\t#t = 0;\n\t#n = 0;";
+// The comment sits BETWEEN the stock fields so this patched text does not
+// contain the stock text as a substring — otherwise the mixed-state check
+// below would fire on a re-run (the fields entry would never be idempotent).
 const PATCHED_FIELDS =
-	"#e = new ae();\n\t#t = 0;\n\t#n = 0;\n\t// [campfire publish patch] last accepted estimate write, µs\n\t#r = 0;";
+	"#e = new ae();\n\t#t = 0; // [campfire publish patch] last accepted estimate write, µs\n\t#n = 0;\n\t#r = 0;";
+
+// [campfire publish patch] Capture-output clear on a source swap.
+//
+// Both captures (video/display, audio/format) clear their output signal when
+// the source effect re-runs — which fires on EVERY device switch, since the
+// source signal changes. In between the old graph's teardown and the new
+// graph's first frame (tens of ms; for audio the AudioContext rebuild), the
+// encoder's config resolves to undefined and the catalog DROPS the rendition.
+// A rendition dropping out of the catalog re-registers the broadcast's track
+// set: the net track producer closes, the SFU aborts the publisher's streams
+// ("publish error: … aborted by the remote server"), the broadcast
+// re-announces, the SFU re-routes, and every receiver's v/a subscriptions
+// abort and re-subscribe mid-call. That churn recovers in headless tests and
+// wedges calls on real hardware (the camera-switch bug).
+//
+// Fix: clear the output only when the source was actually REMOVED (undefined),
+// not when it was swapped. A swapped-in source re-sets the same output values
+// from its first frame, so a device switch becomes invisible to the catalog
+// (with campfire's fixed-geometry scaler and pinned audio format — see
+// client/src/call/moq.ts — the values are deep-equal, so no catalog writes
+// fire at all). Safari-interruption rebuilds (graph re-arms on `loaded`/
+// `running` flips with the source unchanged) still clear: the source is
+// unchanged there, so `peek()` is truthy and the clear proceeds as before.
+const STOCK_DISPLAY_CLEAR =
+  "t.cleanup(() => {\n\t\t\tthis.#e.display.set(void 0);\n\t\t})";
+const PATCHED_DISPLAY_CLEAR =
+  "t.cleanup(() => {\n\t\t\t// [campfire publish patch] only clear when the source was removed\n\t\t\tif (!this.in.source.peek()) this.#e.display.set(void 0);\n\t\t})";
+const STOCK_FORMAT_CLEAR = "e.cleanup(() => this.#e.format.set(void 0))";
+const PATCHED_FORMAT_CLEAR =
+  "e.cleanup(() => {\n\t\t\t// [campfire publish patch] only clear when the source was removed\n\t\t\tif (!this.in.source.peek()) this.#e.format.set(void 0);\n\t\t})";
 
 // (name, stock, patched, expected stock sites).
 const R = [
@@ -59,6 +92,8 @@ const R = [
   ["capture latencyHint", STOCK_HINT, PATCHED_HINT, 1],
   ["estimate flush rate-limit", STOCK_FLUSH, PATCHED_FLUSH, 1],
   ["estimate fields", STOCK_FIELDS, PATCHED_FIELDS, 1],
+  ["display clear on source swap", STOCK_DISPLAY_CLEAR, PATCHED_DISPLAY_CLEAR, 1],
+  ["format clear on source swap", STOCK_FORMAT_CLEAR, PATCHED_FORMAT_CLEAR, 1],
 ];
 
 let file = readFileSync(target, "utf8");

@@ -144,6 +144,24 @@ export interface MoqDebugInfo {
     aud: { frames: number; bytes: number } | null;
     audActive: boolean | null;
   } | null;
+  /** The uplink catalog's v/a config snapshot, as published on the hang
+   *  (debug build): codec + description hex + dimensions/rate. The e2e
+   *  device-switch assertions compare this across a switch — a device
+   *  swap must not move it (moving it means the SFU aborts the uplink
+   *  streams and receivers re-subscribe; see `scaledVideoSource`). */
+  cat?: {
+    v: {
+      codec: string;
+      description?: string;
+      codedWidth?: number;
+      codedHeight?: number;
+    } | null;
+    a: {
+      codec: string;
+      sampleRate?: number;
+      numberOfChannels?: number;
+    } | null;
+  } | null;
 }
 
 /** Per-participant downlink state for the e2e harness (debug hook; the
@@ -353,6 +371,97 @@ interface Downlink {
   audBufferSig: Signal<Net.Time.Milli>;
 }
 
+/// Encoded-camera pacing: the frame scaler below and the encoder config
+/// must agree (same frame rate; the scaler targets exactly the size the
+/// encoder derives for any source under `maxPixels`).
+const VIDEO_FPS = 20;
+
+/** The video encoder's pixel budget: 320x240 by design (one tile-sized
+ *  rendition for everyone, loss-reordering §5), overridable by the e2e
+ *  harness. */
+const videoMaxPixels = (): number =>
+  (__CAMPFIRE_DEBUG__ && window.__campfire_video_maxpx) || 320 * 240;
+
+/** The encode size the library's video encoder derives from a capture of
+ *  `width × height` under a `maxPixels` budget (its #runDimensions: one
+ *  ratio shrink, then both dimensions floored to a multiple of 16).
+ *  Feeding the encoder frames of exactly this size makes it pass them
+ *  through 1:1, so its config — and the catalog's codec/description —
+ *  cannot change when the camera does. */
+function encodeSize(
+  width: number,
+  height: number,
+  maxPixels: number,
+): { width: number; height: number } {
+  const ratio = Math.min(Math.sqrt(maxPixels / (width * height)), 1);
+  return {
+    width: Math.max(16, 16 * Math.floor((width * ratio) / 16)),
+    height: Math.max(16, 16 * Math.floor((height * ratio) / 16)),
+  };
+}
+
+/** Wrap a camera's frames as a frame source whose every frame is exactly
+ *  `size` (contain-fit, letterboxed onto black).
+ *
+ *  The point is stability: the library's video encoder derives its config
+ *  from the frames it sees, and a config change rewrites the catalog
+ *  (codec/description) → receivers rebuild their whole decoder pipeline →
+ *  the SFU cancels and re-anchors the publish streams mid-flight
+ *  ("stream has been aborted by remote server"). On real hardware that
+ *  churn can wedge the call outright — the camera-switch bug (a real
+ *  camera also re-probes the codec, and a failed hardware reconfigure
+ *  closes the encoder fatally). Constant geometry makes a device switch
+ *  invisible to the transport: same encode size, same codec, same
+ *  catalog, and the receivers' decoders just keep decoding new pixels.
+ *
+ *  The output pixel format is canonicalized too, for the same reason:
+ *  every frame is drawn through a 2d canvas, so the encoder always sees
+ *  BGRA regardless of what the camera natively delivers (typically
+ *  I420). Copying a right-sized frame through would preserve its native
+ *  format — and a swap between a same-size camera (copy, I420) and a
+ *  different-size one (canvas, BGRA) would flip the encoder's input
+ *  format mid-call: another re-probe, another catalog rewrite, the same
+ *  churn this scaler exists to prevent.
+ *
+ *  Timestamps are rewritten onto the shared `performance.now() * 1000`
+ *  epoch (the FrameSource contract): the capture passes a "frames" source
+ *  through unrewritten, but a raw MediaStreamTrackProcessor stamps capture
+ *  time — the audio worklet and the <video> fallback share the wall-clock
+ *  epoch, and a/v sync depends on it. */
+function scaledVideoSource(
+  frames: ReadableStream<VideoFrame>,
+  size: { width: number; height: number },
+): Publish.Video.FrameSource {
+  let canvas: OffscreenCanvas | null = null;
+  frames = frames.pipeThrough(
+    new TransformStream<VideoFrame, VideoFrame>({
+      transform: (frame, controller) => {
+        const timestamp = performance.now() * 1000;
+        // Contain-fit: a swapped-in camera keeps its own aspect; the
+        // leftover space stays black, like a tile letterboxing it. A
+        // right-sized frame pays a same-size draw — cheap, and it keeps
+        // the output format canonical (see the format note above).
+        canvas ??= new OffscreenCanvas(size.width, size.height);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("2d context unavailable for camera scaling");
+        const scale = Math.min(
+          size.width / frame.displayWidth,
+          size.height / frame.displayHeight,
+        );
+        // Even dimensions keep the encoder's chroma subsampling happy.
+        const w = Math.max(2, Math.round(frame.displayWidth * scale) & ~1);
+        const h = Math.max(2, Math.round(frame.displayHeight * scale) & ~1);
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, size.width, size.height);
+        ctx.drawImage(frame, (size.width - w) / 2, (size.height - h) / 2, w, h);
+        controller.enqueue(new VideoFrame(canvas, { timestamp }));
+        frame.close();
+      },
+    }),
+  );
+  return { frames, frameRate: VIDEO_FPS };
+}
+
 /** A live call session: the MoQ connection plus both media directions. */
 export class MoqCall {
   /** The negotiated wire version ("" until the session is established). */
@@ -374,10 +483,40 @@ export class MoqCall {
   private screenBroadcast: Publish.Broadcast | null = null;
   private videoCapture: Publish.Video.Capture | null = null;
   private videoEncoder: Publish.Video.Encoder | null = null;
+  /** Live-switchable camera source: a `Signal` passed as the Capture's
+   *  `source` is stored as-is (`getter` reuses an existing readable), so
+   *  `set(source)` re-runs only the capture's frame pipeline. The
+   *  rendition, its net track producer and the catalog keep their
+   *  identity — receivers never see the device swap. Closing/rebuilding
+   *  the encoder instead would update the hang's catalog AND (the
+   *  broadcast's rendition-map effect) re-create every rendition's net
+   *  track, including audio: receivers' v/a subscriptions abort
+   *  ("stream has been aborted by remote server") and the video side
+   *  has no watchdog to recover — the conversation dies.
+   *
+   *  The source is usually a `FrameSource` (`scaledVideoSource`) whose
+   *  frames all carry the call's fixed encode geometry — a real camera
+   *  switch cannot move the encoder's config, which is the other half of
+   *  the fix (a geometry change re-probes the codec, rewrites the
+   *  catalog's description and makes receivers re-subscribe mid-call). */
+  private videoSource: Signal<Publish.Video.Source> | null = null;
+  /** The fixed encode geometry every camera source is scaled to (the
+   *  first camera's size, `encodeSize`-capped); null when the first
+   *  camera's settings were unreadable and swaps pass tracks raw. */
+  private videoSize: { width: number; height: number } | null = null;
+  /** Cancels the synthetic-frame pump (`testSwapFrames`), set while it is
+   *  the active camera source. */
+  private framePumpCancel: (() => void) | null = null;
   /** Uplink camera rendition gate (camera off → omitted from the catalog). */
   private videoEnabled: Signal<boolean> | null = null;
   private audioCapture: Publish.Audio.Capture | null = null;
   private audioEncoder: Publish.Audio.Encoder | null = null;
+  /** Live-switchable mic source (see `videoSource`): swapping the device
+   *  must not re-create the audio net track — every receiver's audio
+   *  subscription would abort with it. The capture pins its output format
+   *  (see `buildAudio`) so a real mic swap cannot move the audio catalog
+   *  either. */
+  private audioSource: Signal<Publish.Audio.StreamTrack> | null = null;
   private screenCapture: Publish.Video.Capture | null = null;
   private screenEncoder: Publish.Video.Encoder | null = null;
   /** Uplink bandwidth estimate (bps, issues.md "videostreams should scale
@@ -536,13 +675,33 @@ export class MoqCall {
     }
   }
 
-  /** Build (or rebuild) the camera capture + encoder for `track` on the
-   *  call's broadcast. Config identical across rebuilds — a device swap
-   *  must not silently change rendition settings. */
+  /** Build the camera capture + encoder for `track` on the call's
+   *  broadcast. Config identical across rebuilds — a device swap must not
+   *  silently change rendition settings. */
   private buildVideo(track: MediaStreamTrack): void {
     if (!this.broadcast) return;
+    // Fixed encode geometry for the whole call: the FIRST camera's size,
+    // capped exactly the way the encoder caps any source (encodeSize —
+    // maxPixels, 16-aligned). Every camera (the first included) is scaled
+    // to it, so the encoder sees a constant size forever and never
+    // re-probes/reconfigures — the catalog's codec/description stay
+    // stable across device switches (scaledVideoSource for the why).
+    // Falls back to passing the track raw when its settings are
+    // unreadable (a resize never happened in that world either).
+    const settings = track.getSettings();
+    const size =
+      settings.width && settings.height
+        ? encodeSize(settings.width, settings.height, videoMaxPixels())
+        : null;
+    this.videoSize = size;
+    const source = new Signal(
+      size
+        ? scaledVideoSource(new MediaStreamTrackProcessor({ track }).readable, size)
+        : (track as Publish.Video.StreamTrack),
+    );
+    this.videoSource = source;
     const capture = new Publish.Video.Capture({
-      source: track as Publish.Video.StreamTrack,
+      source,
     });
     this.videoCapture = capture;
     const enabled = new Signal(true);
@@ -564,10 +723,8 @@ export class MoqCall {
         // with (latency-optimization §9.2), and the 2 s keyframes halve
         // the per-second full-frame flights that stall the audio
         // streams. The e2e harness can override maxPixels (320x240).
-        maxPixels:
-          (__CAMPFIRE_DEBUG__ && window.__campfire_video_maxpx) ||
-          320 * 240,
-        frameRate: 20,
+        maxPixels: videoMaxPixels(),
+        frameRate: VIDEO_FPS,
         maxBitrate: 500_000,
         keyframeInterval: Net.Time.Milli(2000),
       },
@@ -585,13 +742,24 @@ export class MoqCall {
   // the simplification: ONE tile-sized rendition for everyone — that is
   // what bounds per-participant cost.
 
-  /** Build (or rebuild) the mic capture + encoder for `track` (see
-   *  `buildVideo`). */
+  /** Build the mic capture + encoder for `track` (see `buildVideo`). */
   private buildAudio(track: MediaStreamTrack): void {
     if (!this.broadcast) return;
+    const source = new Signal(track as Publish.Audio.StreamTrack);
+    this.audioSource = source;
     const capture = new Publish.Audio.Capture({
-      source: track as Publish.Audio.StreamTrack,
+      source,
       enabled: true,
+      // Pin the capture format: a real mic swap creates a new
+      // AudioContext whose rate defaults to the new device's reported
+      // rate (e.g. 44.1 kHz), and the channel count defaults to the
+      // mic's. Either moving changes the audio catalog (sampleRate /
+      // numberOfChannels) → receivers rebuild their audio pipeline →
+      // SFU churn mid-call. 48 kHz mono is the call standard (the
+      // library resamples anyway; the worklet downmixes to the pinned
+      // channel count with explicit channelCountMode).
+      sampleRate: 48000,
+      channelCount: 1,
     });
     this.audioCapture = capture;
     this.audioEncoder = new Publish.Audio.Encoder("a", {
@@ -631,29 +799,86 @@ export class MoqCall {
     });
   }
 
-  /** Swap the camera mid-call: tear the capture + encoder down, rebuild
-   *  from the new track on the same broadcast. The catalog updates (the
-   *  new encoder re-registers the `v` rendition) → re-announce →
-   *  receivers' stall watchdog re-subscribes; the canvas keeps its last
-   *  frame during the gap. */
+  /** Swap the camera mid-call WITHOUT touching the broadcast: the new
+   *  track rides the existing capture's live source signal, so the
+   *  rendition, its net track producer and the catalog all keep their
+   *  identity — receivers keep their subscriptions and see the new
+   *  camera within a frame or two. Rebuilding the encoder (the old
+   *  behavior) mutated the hang's catalog and re-created every
+   *  rendition's net track, aborting receivers' v/a subscriptions
+   *  ("stream has been aborted by remote server"); video has no
+   *  watchdog to recover from that. The new camera is also scaled onto
+   *  the call's fixed encode geometry (`scaledVideoSource`): without
+   *  that, a different-resolution/aspect camera moves the encoder's
+   *  config, which rewrites the catalog's description and makes every
+   *  receiver rebuild its decoder pipeline mid-call — the real-device
+   *  half of the same bug. */
   swapVideo(track: MediaStreamTrack, on: boolean): void {
-    this.videoEncoder?.close();
-    this.videoEncoder = null;
-    this.videoCapture?.close();
-    this.videoCapture = null;
-    this.buildVideo(track);
-    // The new encoder gates on its own signal; re-apply the camera
-    // toggle so an off camera stays off across the swap.
+    if (this.videoSource && this.videoCapture) {
+      // Scale the new camera onto the call's fixed encode geometry — the
+      // encoder cannot tell a device switch happened (swap comment).
+      const size = this.videoSize;
+      this.videoSource.set(
+        size
+          ? scaledVideoSource(new MediaStreamTrackProcessor({ track }).readable, size)
+          : (track as Publish.Video.StreamTrack),
+      );
+    } else {
+      // No uplink camera was built (a camera-less join): register the
+      // rendition now. A catalog change on a live hang re-routes it and
+      // receivers re-subscribe — the one-time cost of adding a camera.
+      this.buildVideo(track);
+    }
+    // Re-apply the camera toggle so an off camera stays off across the
+    // swap (the gate signal persists across device changes).
     this.videoEnabled?.set(on);
   }
 
   /** Swap the microphone mid-call (see `swapVideo`). */
   swapAudio(track: MediaStreamTrack): void {
-    this.audioEncoder?.close();
-    this.audioEncoder = null;
-    this.audioCapture?.close();
-    this.audioCapture = null;
-    this.buildAudio(track);
+    if (this.audioSource && this.audioCapture) {
+      this.audioSource.set(track as Publish.Audio.StreamTrack);
+    } else {
+      this.buildAudio(track);
+    }
+  }
+
+  /** E2e (debug builds): replace the camera source with synthetic frames of
+   *  `width × height` — a different native geometry than the live camera
+   *  — routed through the same fixed-geometry scaler (`scaledVideoSource`).
+   *  A real camera switch with different dimensions lands exactly like
+   *  this: the catalog (codec + description + dimensions) must not move
+   *  and the uplink streams must not abort. Returns false when there is
+   *  no camera uplink to swap. A later `swapVideo` (switching back to a
+   *  real camera) cancels the pump via the stream's cancel hook. */
+  testSwapFrames(width: number, height: number): boolean {
+    if (!this.videoSource || !this.videoSize) return false;
+    const canvas = new OffscreenCanvas(width, height);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return false;
+    let timer: number | undefined;
+    let tickCount = 0;
+    const pump = new ReadableStream<VideoFrame>({
+      start: (controller) => {
+        const tick = () => {
+          tickCount++;
+          ctx.fillStyle = `hsl(${tickCount % 360} 60% 40%)`;
+          ctx.fillRect(0, 0, width, height);
+          ctx.fillStyle = "#fff";
+          ctx.fillRect((tickCount * 5) % width, height * 0.4, 10, 10);
+          controller.enqueue(
+            new VideoFrame(canvas, { timestamp: performance.now() * 1000 }),
+          );
+          timer = window.setTimeout(tick, 50);
+        };
+        tick();
+      },
+      cancel: () => window.clearTimeout(timer),
+    });
+    this.framePumpCancel?.();
+    this.videoSource.set(scaledVideoSource(pump, this.videoSize));
+    this.framePumpCancel = () => window.clearTimeout(timer);
+    return true;
   }
 
   /** Poll the transport's send-rate estimate into `estimate` at ~1 Hz
@@ -717,6 +942,10 @@ export class MoqCall {
               cam: this.videoEncoder?.out.stats.peek() ?? null,
               aud: this.audioEncoder?.out.stats.peek() ?? null,
               audActive: this.audioEncoder?.out.active.peek() ?? null,
+            },
+            cat: {
+              v: this.videoEncoder?.out.catalog.peek() ?? null,
+              a: this.audioEncoder?.out.catalog.peek() ?? null,
             },
           });
         }
@@ -1180,10 +1409,15 @@ export class MoqCall {
     this.videoEncoder = null;
     this.videoCapture?.close();
     this.videoCapture = null;
+    this.videoSource = null;
+    this.videoSize = null;
+    this.framePumpCancel?.();
+    this.framePumpCancel = null;
     this.audioEncoder?.close();
     this.audioEncoder = null;
     this.audioCapture?.close();
     this.audioCapture = null;
+    this.audioSource = null;
     this.broadcast?.close();
     this.broadcast = null;
     this.session?.close();
