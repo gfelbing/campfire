@@ -10,7 +10,7 @@ members = [
 [workspace.package]
 version = "0.0.24"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 license-file = "LICENSE"
 repository = "https://github.com/campfire/campfire"
 
@@ -49,8 +49,8 @@ wtransport = { version = "0.7", features = ["quinn"] }
 # MoQ SFU (crates/campfire-server). Pinned to the vendored copy in
 # third_party/moq-net (see third_party/moq-net/PATCH.md for the local fix
 # and how to re-vendor on a bump).
-moq-net = "0.3.23"
-moq-tokio = { version = "0.19.36", default-features = false }
+moq-net = "0.3.24"
+moq-tokio = { version = "0.19.38", default-features = false }
 web-transport-trait = "0.4"
 
 # Internal crates

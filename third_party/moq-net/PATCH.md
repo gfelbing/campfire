@@ -1,7 +1,7 @@
-# Vendored moq-net 0.3.23, patched
+# Vendored moq-net 0.3.24, patched
 
 This is a copy of the [`moq-net`](https://github.com/moq-dev/moq) crate,
-version 0.3.23 (2026-11-11), vendored so the SFU can depend on a local patch
+version 0.3.24 (2026-11-23), vendored so the SFU can depend on a local patch
 via `[patch.crates-io]` in the workspace root `Cargo.toml`. It is not a
 workspace member: it is built as an ordinary dependency, only its source lives
 in this repository.
@@ -22,12 +22,13 @@ Without it, the burst never enters `live`, so:
   closes the session (close code 15, reason `duplicate announce for <path>`).
 
 That is what killed the second participant's session whenever a first
-participant's tab reloaded and re-announced the same hang path. Upstream fixed
-the same defect after 0.3.23; this change mirrors that fix.
+participant's tab reloaded and re-announced the same hang path. The 0.3.24
+release still omits the initial routes from `live`, so the patch remains
+necessary.
 
 A second, cosmetic change: `src/model/frame.rs` uses the renamed
-`AtomicUsize::try_update` (the 0.3.23 source calls the deprecated alias
-`fetch_update`, which the pinned Rust 1.99.1 warns about).
+`AtomicUsize::try_update` (the 0.3.24 source calls the deprecated alias
+`fetch_update`, which current Rust warns about).
 
 See the end of this file for the campfire `serving_max_age` deviation.
 
@@ -40,7 +41,7 @@ Check `CHANGELOG.md` of the new version for other fixes while you are there.
 
 ## Campfire deviation: serving_max_age for pre-06 wires
 
-Upstream (0.3.23, `src/lite/publisher.rs`): for Lite01/02 — which cannot
+Upstream (0.3.24, `src/lite/publisher.rs`): for Lite01/02 — which cannot
 carry a subscriber max-age on the wire — `serving_max_age` returns
 `MAX_SAFE_AGE_MS` (unbounded), so nothing is ever skipped under legacy
 peers. Campfire serves only its own lite-02 clients, and for live calls
@@ -60,10 +61,8 @@ With both arms identical the upstream fallback constant
 `MAX_SAFE_AGE_MS` became dead code; it is removed (its doc comment
 lives on in the rewritten `serving_max_age` doc).
 
-## Freshness (2026-11-18)
+## Freshness (2026-11-30)
 
-0.3.23 is still the newest crates.io release. Upstream main has diverged
-heavily since (the lite-07 wire, the auth rework, the `moq-tokio` API
-changes) but none of it is published; moving to it means rewriting the
-SFU integration against a new API. The fork stays at 0.3.23 + the
-announce-init patch above until a release line carries a reason to move.
+0.3.24 is the newest crates.io release. Re-vendored from that release and
+re-applied the announce-init, live-edge serving-budget, and `try_update`
+patches above; 0.3.24 does not include any of them.

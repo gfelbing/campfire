@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.91"
 name = "moq-net"
-version = "0.3.23"
+version = "0.3.24"
 authors = ["Luke Curley"]
 build = false
 autolib = false
@@ -139,6 +139,10 @@ name = "rejoin"
 path = "tests/rejoin.rs"
 
 [[test]]
+name = "relay_restart"
+path = "tests/relay_restart.rs"
+
+[[test]]
 name = "restart_lingering"
 path = "tests/restart_lingering.rs"
 
@@ -149,6 +153,10 @@ path = "tests/session_close.rs"
 [[test]]
 name = "settled_end_survives_abort"
 path = "tests/settled_end_survives_abort.rs"
+
+[[test]]
+name = "stream_credit"
+path = "tests/stream_credit.rs"
 
 [[test]]
 name = "subscribe_tracks"
