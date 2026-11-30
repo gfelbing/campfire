@@ -550,7 +550,14 @@ class WTConn {
   }
 
   sendMsg(msg: ClientMsg): void {
-    void this.writer?.write(encodeLine(msg));
+    const writer = this.writer;
+    if (!writer) return;
+    // A write that fails on a dying transport (the read path has not
+    // observed the death yet) triggers the reconnect instead of rejecting
+    // unhandled.
+    void writer.write(encodeLine(msg)).catch(() => {
+      this.conn.onTransportDown(this.gen);
+    });
   }
 
   /** Transport RTT in ms via `getStats().smoothedRtt` — `WebTransport`
