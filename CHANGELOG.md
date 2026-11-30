@@ -4,6 +4,27 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.27] — 2026-11-30
+
+The steady-speaking release: local and remote speaking outlines stop
+chattering, the local meter shares the mic's audio graph instead of
+creating its own, and Helm publishing rides out GHCR's transient tag
+races.
+
+### Fixed
+
+- The local speaking meter no longer creates and closes a second
+  `AudioContext` when the local stream is replaced. Its analyser taps the
+  raw mic in the same per-call context as the denoiser, so camera-only
+  updates do not churn the audio graph and noise-gate gain changes do not
+  independently flicker the highlight. Local and remote indicators now
+  share hysteresis (on above 24, off below 16) and a 300 ms hold across
+  short quiet gaps, with unit coverage for the threshold and hold edges.
+- Helm chart publishing retries the complete GHCR push up to five times
+  with a short increasing backoff. This covers the registry's occasional
+  manifest/tag race, where the chart upload succeeds but the final tag
+  briefly fails with `sha256:...: not found`.
+
 ## [0.0.26] — 2026-11-30
 
 The container-repair release: the Docker build returns to a published
