@@ -432,7 +432,10 @@ ization 20 ms, uplink ~48 kbps + FEC. Expected wall mouth-to-ear ~50–65 ms
 (the step-7 win partially traded back for robustness), with underrun
 exposure extended from ~40 ms to ~160 ms of arrival jitter. The 10 ms-frame
 instant configuration remains documented above if speed is ever again worth
-more than continuity.
+more than continuity. (Updated: the 40 ms floor is a *floor* — the adaptive
+audio delay of loss-reordering §2 step 1 (retry) raises it toward the
+240 ms VoIP ceiling on a ring-underrun edge, hysteresis-cooled, and resets
+on a downlink rebuild. On clean calls it never moves.)
 
 ## 9. A/v sync + video CPU (step 10)
 

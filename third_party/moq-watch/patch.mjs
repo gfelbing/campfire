@@ -106,6 +106,11 @@ const M = [
     "\t\t\tif (await this.#n?.wait(i.timestamp, e.abort), t.state === \"closed\") return !1;",
     "\t\t\t{ // [campfire catch-up] Bounded pacing wait. Stock waits until the ring playhead\n\t\t\t// reaches the frame's timestamp minus headroom. If the container consumer\n\t\t\t// skipped ahead by more than the headroom (a gap in the media timeline),\n\t\t\t// the ring drains, the playhead never arrives, and the wait blocks\n\t\t\t// forever (audio flatline). On a 2000 ms grace expiry with the playhead\n\t\t\t// still more than a second behind, reset the ring: the next insert\n\t\t\t// re-anchors the playhead at this frame's timestamp, so playback skips\n\t\t\t// the (already dropped) gap instead of stalling.\n\t\t\t\tlet cfUp = !1;\n\t\t\t\tconst cfWait = this.#n?.wait(i.timestamp, e.abort);\n\t\t\t\tcfWait?.catch(() => {});\n\t\t\t\tconst cfT = setTimeout(() => { cfUp = !0; }, 2000);\n\t\t\t\tawait Promise.race([cfWait, new Promise((s) => setTimeout(s, 2000))]).catch(() => {});\n\t\t\t\tclearTimeout(cfT);\n\t\t\t\tif (cfUp && this.#n && t.state !== \"closed\") {\n\t\t\t\t\tconst cfPh = this.#n.timestamp.peek();\n\t\t\t\t\tif (cfPh == null || i.timestamp - cfPh > 1000000) this.#n.reset();\n\t\t\t\t}\n\t\t\t}\n\t\t\tif (t.state === \"closed\") return !1;"
   ],
+  [
+    "#f: do not read sync.in.delay (adaptive delay without re-anchor)",
+    "\t#f(e) {\n\t\tif (!e.get(this.in.enabled) || e.get(this.sync.in.delay) === \"instant\") return;\n\t\tlet t = e.get(this.source.in.broadcast);",
+    "\t#f(e) {\n\t\t// [campfire adaptive delay] The stock effect reads sync.in.delay\n\t\t// (the \"instant\" mode), which makes this effect re-run on every\n\t\t// runtime delay push. A re-run closes the subscription and rebuilds\n\t\t// the whole decode graph (new AudioDecoder, new paced loop) — the\n\t\t// re-anchor churn that made the first adaptive-delay scheme\n\t\t// unusable (docs/dev/loss-reordering.md §2 step 1). Campfire never\n\t\t// uses the \"instant\" mode: gate on enabled only, so a delay push\n\t\t// reaches the ring via #d (setLatency) alone — no re-subscribe, no\n\t\t// re-anchor.\n\t\tif (!e.get(this.in.enabled)) return;\n\t\tlet t = e.get(this.source.in.broadcast);"
+  ],
 ];
 
 // --- apply ------------------------------------------------------------------

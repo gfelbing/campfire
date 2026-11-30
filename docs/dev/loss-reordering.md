@@ -46,9 +46,9 @@ existing e2e hooks (`__campfire_moq_down`: `jitter`, `bufferedMs`, `audClock`,
 **Acceptance:** a reproducible artifact signature (underrun vs. admit-drop vs. gap)
 for each loss pattern; numbers before any fix.
 
-### Step 1 — Adaptive audio delay (client) — REVERTED
+### Step 1 — Adaptive audio delay (client) — retried, underrun-driven
 
-**Attempted and reverted.** The 1 Hz tick drove `audDelaySig`/
+**First attempt: reverted.** The 1 Hz tick drove `audDelaySig`/
 `audBufferSig` toward `clamp(jitter × 2, 40, 320)` from the `Sync` clock's
 jitter output. Two fatal problems, both observed in a local two-tab setup
 (audio delay ballooned to ~2.5 s):
@@ -57,16 +57,56 @@ jitter output. Two fatal problems, both observed in a local two-tab setup
    in every environment we measured, including a healthy 3-tab local
    call — the estimate is arrival-shape based and never settles near the
    true network jitter, so the target pinned at the cap permanently.
-2. **Each push is churn.** Pushing the delay signal re-runs the watch
+2. **Each push is churn.** Pushing the delay signal re-ran the watch
    library's subscribe effects (the same re-anchor churn as a
    re-announce): re-subscribe → ring re-anchor → gap → jitter estimate
    rises → push again. A feedback loop, capped only by the ceiling.
 
-The fixed `AUDIO_DELAY_MS = 40` budget stays. If adaptation is retried,
-drive it from the connection's PROBE RTT (`session.probe`) or a decoded
-underrun-event counter — a quantity that is zero on clean paths — and
-hysteresis the pushes (at most one rise per N seconds, never decaying
-ticks).
+**Retry (shipped): both failure modes are removed at the source.**
+
+- **Driver = the underrun edge.** The 1 Hz stall watchdog
+  (`moq.ts::checkStalls`) watches the ring's `stalled` flag per downlink:
+  a false→true edge means the playhead parked — the user just heard
+  silence. That quantity is *zero on clean paths*, which is the
+  requirement this step has carried since the revert. (The other
+  candidate, probe RTT, measures the network; the user's artifacts came
+  from a loaded *main thread* — the OpenH264 decode path and the
+  paced-insert loop competing for the same thread — and only the local
+  ring knows about that.)
+- **No churn per push.** The `#f` effect of the audio decoder read
+  `sync.in.delay` (for the `"instant"` mode), which subscribed it to the
+  delay signal and re-ran the whole decode-graph rebuild on every push.
+  A `@moq/watch` patch (11th main-bundle edit, `third_party/moq-watch`)
+  removes that read — campfire never uses `"instant"` — so a push now
+  reaches the ring via `#d` (`setLatency`) alone: headroom, drain floor
+  and capacity follow, no re-subscribe, no re-anchor.
+- **Hysteresis per the original note.** At most one raise per 5 s
+  (`AUD_DELAY_RAISE_COOLDOWN_MS`), doubling with a hard cap
+  (`AUD_DELAY_MAX_MS = 240`: 40 → 80 → 160 → 240), and **no decay** — a
+  full downlink rebuild (the existing stall recovery) resets the floor to
+  the base budget. The raises self-limit: the deeper floor (steady-state
+  ring depth ≈ 1.5× the floor — the paced wait's headroom is one floor)
+  absorbs the stall that caused the underrun, so the underruns stop and
+  with them the raises.
+
+**Cost model.** A raise parks the ring until it refills to the new floor
+(≤ one floor-step of silence) — and it fires *on* an underrun edge, so
+silence is already in progress. An extreme stall can still trip the
+bounded-recovery reset (the `#g` grace, §2 step 5 territory): that is the
+stall's own cost, logged by e2e 5c, not the raise's.
+
+**E2e.** `tools/e2e/moq.js` step 5c starves the *receiver's* main thread
+(3×400 ms spins) and reads the down-hook: underrun edges > 0 must produce
+a raise (baseline-relative — the e2e env overrides the floor to 200 ms —
+capped at 240). Step 5a samples `audioDelayTarget` every 250 ms for 30 s
+and asserts the floor never exceeds the 240 ms cap (the runaway detector
+for the old failure mode). `E2E_AUDIO_ADAPTIVE=0` runs the fixed-floor
+A/B (the raise is disabled in-page; 5c asserts the target never moves).
+In this headless environment the floor rises 200 → 240 ms within the join
+transient on every run; on the 8 s join-window recording the adaptive run
+scored 90.8 % source correlation vs 35.6 % for the fixed floor (single
+run, noisy environment — direction, not proof; the live check is the
+call on the loaded laptop).
 
 ### Step 2 — Make FEC effective for bursts (client uplink)
 
@@ -229,7 +269,7 @@ fewer pixels can).
 |---|---|
 | 0 — loss/reorder emulator | **done**, no root: `tools/e2e/lossproxy.js` — a user-space TCP+UDP proxy in front of the server. `just moq-lossy <loss%> [reorder%] [delay-ms]` (or pass `--loss/--reorder/--delay` to `tools/e2e/moq.js`); the harness spawns it in-process and points the browser at it. Dual-stack (v4+v6 — a QUIC write to a closed address family fails outright, so the proxy must listen on both). Clean run through the proxy passes the 3-tab e2e unchanged |
 | 0 — instrumentation | **done**: `MoqDownHook.gaps/gapMs/reanchors/underruns/audioDelayTarget` (cumulative, 1 Hz diffs in `moq.ts::diagOf`); surfaced in `moq3.js` status lines as `[loss: gaps=n/ms reanch=n under=n tgt=ms]`. Verified live |
-| 1 — adaptive audio delay | **reverted** (see step 1: the `Sync` jitter estimate reads ~100–200 ms even on clean paths, pinning any jitter-driven target at its cap, and each delay-signal push re-runs the library's subscribe effects — the re-anchor churn — ballooning local audio delay to seconds). Needs a trustworthy driver first (probe RTT, or an underrun-event counter — never the `Sync.out.jitter` estimate) |
+| 1 — adaptive audio delay | **done (retry)**: underrun-edge driven (zero on clean paths — the `Sync` jitter estimate is explicitly not used), hysteresis-cooled (one raise per 5 s, doubling, 240 ms cap, no decay), and churn-free (the `#f` delay-read removed by the 11th `@moq/watch` main-bundle edit, so a push reaches the ring via `setLatency` alone). See step 1 |
 | 2 — FEC verification | **pending**: run `just moq-lossy 5` + the moq.js fidelity recording to measure reconstruction before tuning `packetlossperc`/`frameDuration` |
 | 3 — datagrams / video caps | **simplified**: one tile-sized rendition for everyone (320×240@20, 0.5 Mbps, 2 s keyframes) — the per-participant bound without a ladder. The datagram epic (publish/watch patches) remains open |
 

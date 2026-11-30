@@ -52,6 +52,20 @@ import { Signal } from "@moq/signals";
  *  Audio: 4×, matching the ring's 4× capacity (§8 finding 1) so the
  *  writer never has to drop either. Video: 2×. */
 const AUDIO_DELAY_MS = 40;
+/** Adaptive audio delay (loss-reordering §2 step 1, retry): the floor is
+ *  raised toward this ceiling and never back (no decay ticks). 240 ms is
+ *  the VoIP ceiling where conversation stays natural; the ring's
+ *  steady-state depth is ~1.5× the floor (headroom = one floor, §ring
+ *  wait), so at the ceiling the playout survives ~360 ms of main-thread
+ *  stall without underrunning. */
+const AUD_DELAY_MAX_MS = 240;
+/** Hysteresis for the adaptive raise: at most one raise per this window
+ *  (loss-reordering §2: "at most one rise per N seconds, never decaying
+ *  ticks"). Each raise re-runs the library's decode effect (a bounded
+ *  re-anchor — lighter than the full downlink rebuild in checkStalls),
+ *  so the raise RATE is what bounds the churn; the deeper floor then
+ *  stops the underruns, so the raises self-limit. */
+const AUD_DELAY_RAISE_COOLDOWN_MS = 5_000;
 const VIDEO_DELAY_MS = 200;
 /** Backlog budget as a multiple of the delay: audio 4× (matches the
  *  ring's 4× capacity, §8 finding 1); video 2× (skip-stale budget,
@@ -245,6 +259,10 @@ declare global {
     __campfire_record?: boolean;
     __campfire_record_ms?: number;
     __campfire_audio_ms?: number;
+    /** E2e A/B: set false before the call to disable the adaptive audio
+     *  delay raise (fixed 40 ms floor — the pre-adaptation behavior).
+     *  build:e2e only. */
+    __campfire_audio_adaptive?: boolean;
     __campfire_audio_data?: Record<
       string,
       { rate: number; chunks: Float32Array[] }
@@ -360,15 +378,24 @@ interface Downlink {
    *  persistent hole is not re-counted every tick. */
   diagHoles: { start: number; end: number }[];
   /** The downlink's audio delay signals — reported via the e2e hook
-   *  (`audioDelayTarget`). Never pushed at runtime: an earlier adaptive
-   *  scheme drove them from the `Sync` jitter estimate and had to be
-   *  reverted (loss-reordering §4): the estimate reads ~100–200 ms even
-   *  on clean paths, pinning the target at the cap, and each push re-ran
-   *  the library's subscribe effects (the re-anchor churn) — audio delay
-   *  ballooned to seconds. Fixed `AUDIO_DELAY_MS` until a trustworthy
-   *  signal exists. */
+   *  (`audioDelayTarget`). `audDelaySig` is pushed at runtime only by
+   *  the adaptive raise (`raiseAudDelay`, the loss-reordering §2 step 1
+   *  retry): underrun-edge driven, hysteresis-cooled, capped — the
+   *  reverted scheme drove it from the `Sync` jitter estimate, which
+   *  reads ~100–200 ms even on clean paths and pinned the target at the
+   *  cap (each push re-runs the library's subscribe effects — the
+   *  re-anchor churn — ballooning audio delay to seconds). A trustworthy
+   *  driver (the underrun counter, zero on clean paths) now gates it. */
   audDelaySig: Signal<Net.Time.Milli>;
   audBufferSig: Signal<Net.Time.Milli>;
+  /** Previous tick's ring-underrun state (stalled flag) — the adaptive
+   *  audio-delay driver is the underrun EDGE: a quantity that is zero on
+   *  clean paths (loss-reordering §2 step 1 requirement; the reverted
+   *  scheme's `Sync` jitter estimate read 100–200 ms on clean paths and
+   *  pinned the target at the cap). */
+  audUnderLast: boolean;
+  /** Wall-clock ms of the last adaptive delay raise (hysteresis). */
+  lastAudDelayRaiseAt: number;
 }
 
 /// Encoded-camera pacing: the frame scaler below and the encoder config
@@ -1119,6 +1146,8 @@ export class MoqCall {
       diagLastClock: null,
       diagLastStalled: false,
       diagHoles: [],
+      audUnderLast: false,
+      lastAudDelayRaiseAt: 0,
       audDelaySig,
       audBufferSig,
     };
@@ -1191,7 +1220,7 @@ export class MoqCall {
    *     via `lastRebuildAt` so a stubborn case retries at most once per
    *     5 s instead of flapping. */
   private checkStalls(): void {
-    for (const d of this.downlinks.values()) {
+    for (const [id, d] of this.downlinks.entries()) {
       if (this.statusOf(d) !== "live") {
         d.stallSeconds = 0;
         d.lastAudioBytes = 0;
@@ -1273,6 +1302,47 @@ export class MoqCall {
         d.stallCycles = 0;
       }
       d.lastAudioBytes = bytes;
+      // Adaptive audio delay (loss-reordering §2 step 1, retry): on a
+      // ring underrun edge (the playhead parked — the user just heard
+      // silence), raise the playback floor so the steady-state ring
+      // depth (~1.5× the floor) absorbs the main-thread stall that caused
+      // it. Driven by the underrun event itself — zero on clean paths —
+      // never the `Sync` jitter estimate (which pinned the reverted
+      // scheme at the cap). The raise re-runs the library's decode
+      // effect (bounded re-anchor: the ring survives, the subscription
+      // re-anchors); the deeper floor then stops the underruns, so the
+      // raises self-limit. No decay (§2 hysteresis); a full downlink
+      // rebuild resets to the base budget. The 1 Hz tick catches the
+      // edge reliably: the flag stays high until the ring refills to the
+      // floor after the underrun (≥ floor ms).
+      const under = d.audDecoder.out.stalled.peek();
+      if (under && !d.audUnderLast) this.raiseAudDelay(d, id);
+      d.audUnderLast = under;
+    }
+  }
+
+  /** Raise this downlink's audio delay floor on an underrun edge (the
+   *  adaptive part of loss-reordering §2 step 1): double, capped at
+   *  `AUD_DELAY_MAX_MS`, at most once per cooldown. Pushing the delay
+   *  signals is the runtime knob the library already supports end-to-end
+   *  (`Sync.in.delay` → `out.delay` → `ring.setLatency`: headroom and
+   *  drain floor both follow), so no library patch is needed. */
+  private raiseAudDelay(d: Downlink, id: string): void {
+    if (__CAMPFIRE_DEBUG__ && window.__campfire_audio_adaptive === false) {
+      return; // e2e A/B: fixed-floor behavior
+    }
+    const now = Date.now();
+    if (now - d.lastAudDelayRaiseAt < AUD_DELAY_RAISE_COOLDOWN_MS) return;
+    const cur = Number(d.audDelaySig.peek());
+    if (cur >= AUD_DELAY_MAX_MS) return;
+    const next = Math.min(AUD_DELAY_MAX_MS, cur * 2);
+    d.audDelaySig.set(Net.Time.Milli(next));
+    d.audBufferSig.set(Net.Time.Milli(next * AUDIO_BACKLOG_FACTOR));
+    d.lastAudDelayRaiseAt = now;
+    if (__CAMPFIRE_DEBUG__) {
+      console.info(
+        `[campfire] audio delay floor raised ${cur} → ${next} ms (underrun, downlink ${id})`,
+      );
     }
   }
 

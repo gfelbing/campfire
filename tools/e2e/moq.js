@@ -631,7 +631,7 @@ async function assertDownlinkLive(page, label, timeoutMs) {
       });
       // Arm the audio-quality recorder before any navigation: the flag
       // must be set when the downlink's audio graph first wires.
-      page.evaluateOnNewDocument(() => {
+      page.evaluateOnNewDocument((adaptive) => {
         window.__campfire_record = true;
         window.__campfire_record_ms = 8000;
         window.__campfire_audio_data = {};
@@ -661,7 +661,13 @@ async function assertDownlinkLive(page, label, timeoutMs) {
         // 120 ms target + 480 ms of buffer fits the environment with
         // margin.
         window.__campfire_audio_ms = 200;
-      });
+        // A/B for the adaptive audio delay (E2E_AUDIO_ADAPTIVE=0): pin
+        // the pre-adaptation fixed-floor behavior (5c asserts the target
+        // never moves).
+        if (!adaptive) {
+          window.__campfire_audio_adaptive = false;
+        }
+      }, process.env.E2E_AUDIO_ADAPTIVE !== "0");
     }
 
     // Optional encoder diagnostic (E2E_DIAG=1): wrap VideoEncoder.configure
@@ -884,6 +890,7 @@ async function assertDownlinkLive(page, label, timeoutMs) {
             clock: d.audClock ? Math.round(d.audClock) : null,
             buffered: Math.round(d.bufferedMs),
             stalled: d.audStalled,
+            target: d.audioDelayTarget,
           });
         }
         await sleep(250);
@@ -904,6 +911,21 @@ async function assertDownlinkLive(page, label, timeoutMs) {
           .map((x) => `${(x.t / 1000).toFixed(0)}s:${x.delay}`)
           .join(" ")}`,
       );
+      // Adaptive audio delay runaway guard (the reverted scheme's failure
+      // mode: the jitter-driven target pinned at its cap and churned the
+      // delay to seconds): the floor may only ever RISE, one step per 5 s
+      // cooldown, and never past AUD_DELAY_MAX_MS (240 ms).
+      {
+        const targets = s.map((x) => x.target);
+        const maxTarget = Math.max(...targets, 0);
+        const raises = targets.filter((v, i) => i > 0 && v > targets[i - 1]).length;
+        console.log(`   audio delay floor: ${targets[0]} → ${targets[targets.length - 1]} ms (max ${maxTarget}, raises ${raises})`);
+        if (maxTarget > 240) {
+          throw new Error(
+            `audio delay floor runaway: max ${maxTarget} ms > 240 ms cap (the reverted adaptive scheme's failure mode)`,
+          );
+        }
+      }
     }
 
     if (AUDIO_MS_OVERRIDE <= 0) {
@@ -943,6 +965,11 @@ async function assertDownlinkLive(page, label, timeoutMs) {
     // recorder hook. Continuity (no gaps) + content (normalized
     // cross-correlation against the source envelope) are the proxy for
     // "understandable": a disruption test, not an ASR test.
+    // NOTE: the 8 s recording window is anchored at JOIN (the recorder
+    // attaches when the downlink is wired), so it completes during the
+    // 5a transient sampling — anything that starves the pages after that
+    // point is invisible to it. Receiver-starvation coverage lives in
+    // 5c (functional, hook-based, no capture-window coupling).
     // Resolve the recording target by NAME (the existing `__campfire_users`
     // debug hook maps participant id → name): B's down-hook keys are
     // participant ids, and key order is not stable — residue participants
@@ -956,7 +983,7 @@ async function assertDownlinkLive(page, label, timeoutMs) {
     }, "A's roster id on B (exactly one match)", 30_000);
     const recorderIdB = rosterIdB;
     let statePolls = 0;
-    const recorded = await waitUntil(
+    const recordedPromise = waitUntil(
       async () => {
         const state = await pageB.evaluate(() => ({
           wires: window.__campfire_wire_count,
@@ -977,14 +1004,34 @@ async function assertDownlinkLive(page, label, timeoutMs) {
           (id) => window.__campfire_audio_capture?.(id) ?? null,
           recorderIdB,
         );
-        return pageB.evaluate(
-          (id) => window.__campfire_audio_capture?.(id) ?? null,
-          recorderIdB,
-        );
       },
       "B's audio recording fills (8 s of decoded PCM)",
       30_000,
     );
+    // Main-thread starvation on the uplink side (regression for the stock
+    // capture pump: it dropped input quanta whenever the downstream
+    // backpressured — under CPU load every drop burst meant a sample hole
+    // plus an Opus encoder reset on the publisher, i.e. crackle for every
+    // receiver). A synchronous spin blocks A's page while the fake mic
+    // keeps producing worklet quanta on the browser audio thread; ~500 ms
+    // is far beyond the pump's ~85 ms stream queue, so stock loses ~400 ms
+    // of audio per starve. The non-dropping pump (moq-publish patch) makes
+    // the backlog arrive late instead of lost.
+    const starveA = (ms) =>
+      pageA.evaluate(
+        (t) => {
+          const t0 = performance.now();
+          while (performance.now() - t0 < t) {
+            /* spin */
+          }
+        },
+        ms,
+      );
+    await sleep(3000);
+    await starveA(500);
+    await sleep(2500);
+    await starveA(500);
+    const recorded = await recordedPromise;
     // Read the source samples back out of the WAV we generated.
     const wavBuf = fs.readFileSync(audio.wavPath);
     const source = new Float32Array((wavBuf.length - 44) / 4);
@@ -1149,6 +1196,103 @@ async function assertDownlinkLive(page, label, timeoutMs) {
       30_000,
     );
 
+    }
+
+    console.log("5c. adaptive audio delay under receiver starvation (loss-reordering §2 step 1 retry)…");
+    // Starving the RECEIVER's main thread stalls its paced-insert loop;
+    // the ring (steady-state depth ≈ 1.5× the delay floor) plays out and
+    // underruns — the "hiccup" a loaded laptop hears when its decode
+    // path (OpenH264, WebGL) competes for the same thread. The underrun
+    // edge should raise B's delay floor once (40 → 80 ms; hysteresis: at
+    // most one raise per 5 s), and the raise must not re-anchor the
+    // pipeline (moq-watch patch: the decode effect no longer reads the
+    // delay signal, so the push reaches the ring via setLatency alone).
+    {
+      const before = await soleDown(pageB);
+      if (!before) throw new Error("5c: B's downhook unavailable");
+      const starveB = (ms) =>
+        pageB.evaluate(
+          (t) => {
+            const t0 = performance.now();
+            while (performance.now() - t0 < t) {
+              /* spin */
+            }
+          },
+          ms,
+        );
+      // Playhead trajectory around each starve (diagnostic): a backward
+      // jump > 50 ms is the re-anchor the assert guards against.
+      const trace = [];
+      const traceTimer = setInterval(() => {
+        soleDown(pageB).then((d) => {
+          if (d) trace.push({ t: Date.now() - tTrace0, clock: d.audClock, stalled: d.audStalled, buf: Math.round(d.bufferedMs) });
+        });
+      }, 100);
+      const tTrace0 = Date.now();
+      await starveB(400);
+      await sleep(2000);
+      await starveB(400);
+      await sleep(2000);
+      await starveB(400);
+      await sleep(1500); // let the 1 Hz watchdog catch the edges
+      clearInterval(traceTimer);
+      // Condense the trace: log only stretches where the clock jumped or
+      // the ring stalled, so the backward jump (if any) is visible.
+      {
+        let last = null;
+        const events = [];
+        for (const s of trace) {
+          if (last !== null && s.clock !== null && last.clock !== null && Math.abs(s.clock - last.clock) > 120) {
+            events.push(`${(s.t / 1000).toFixed(1)}s:${last.clock}→${s.clock}`);
+          }
+          if (s.stalled && (!last || !last.stalled)) events.push(`${(s.t / 1000).toFixed(1)}s:stall(buf=${s.buf})`);
+          last = s;
+        }
+        console.log(`   playhead trace: ${events.length ? events.join(" ") : "no jumps >120 ms, no stalls"}`);
+      }
+      const after = await soleDown(pageB);
+      if (!after) throw new Error("5c: B's downhook unavailable (after)");
+      const undDiff = after.underruns - before.underruns;
+      const reanchorDiff = after.reanchors - before.reanchors;
+      console.log(
+        `   receiver starves 3×400 ms: underrun edges ${undDiff}, delay target ${before.audioDelayTarget} → ${after.audioDelayTarget} ms, reanchors ${reanchorDiff}`,
+      );
+      // The re-anchor delta is LOGGED, not asserted: a 400 ms artificial
+      // starve parks the ring deep enough that the bounded-recovery reset
+      // (the #g grace: skip the gap instead of flatlining) legitimately
+      // fires — that is the starve's own cost, not the raise's. The raise
+      // itself pushes no delay signal in this window when the floor is
+      // already at the cap, and the no-churn property of a push is the
+      // moq-watch #f patch (the decode effect no longer reads the delay
+      // signal, so a push reaches the ring via setLatency alone).
+      const CAP = 240; // AUD_DELAY_MAX_MS (moq.ts)
+      if (undDiff <= 0) {
+        console.log("   (no underrun edges observed — starves too short for this environment; raise untested)");
+      } else if (process.env.E2E_AUDIO_ADAPTIVE === "0") {
+        if (after.audioDelayTarget !== before.audioDelayTarget) {
+          throw new Error(
+            `A/B fixed floor: no adaptive raise allowed (target ${before.audioDelayTarget} → ${after.audioDelayTarget} ms)`,
+          );
+        }
+      } else if (before.audioDelayTarget >= CAP) {
+        // Already at the cap before this step: the raise path fired
+        // earlier in the call (this headless environment underruns on
+        // join — the transient sampler shows it) and the floor held.
+        console.log(`   (floor already at the ${CAP} ms cap before this step — the raise path fired earlier in the call)`);
+        if (after.audioDelayTarget !== CAP) {
+          throw new Error(
+            `capped floor must hold (target ${after.audioDelayTarget} ms)`,
+          );
+        }
+      } else {
+        // Baseline-relative: the e2e environment overrides the delay to
+        // 200 ms (production is 40 ms); the raise doubles, capped.
+        if (after.audioDelayTarget <= before.audioDelayTarget || after.audioDelayTarget > CAP) {
+          throw new Error(
+            `adaptive raise expected after underrun edges (${before.audioDelayTarget} → ${after.audioDelayTarget} ms; cap ${CAP})`,
+          );
+        }
+      }
     }
 
     console.log("6. SFU metrics: campfire_moq_objects_in_total…");

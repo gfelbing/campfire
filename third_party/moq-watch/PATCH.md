@@ -132,6 +132,26 @@ a 0.9 s hole is unrecoverable anyway) plus a ~300 ms gap while the
 latency buffer refills. The `reset()` primitive already existed (track
 re-anchoring); no worklet change was needed.
 
+## The main-bundle edit (11th): adaptive delay without re-anchor
+
+The client's adaptive audio delay (loss-reordering §2 step 1, retry) raises
+the playback floor at runtime by pushing `Sync.in.delay`. The runtime knob
+already existed end-to-end (`in.delay` → `out.delay` → `#d` →
+`ring.setLatency`: headroom, drain floor and capacity all follow), but the
+audio decoder's subscribe effect (`#f`) *also read* `in.delay` (for the
+`"instant"` mode). Reading a signal in an effect subscribes to it, so
+**every delay push re-ran the effect**: close the subscription, build a
+new `AudioDecoder`, a new paced loop — the re-anchor churn that made the
+first adaptive scheme unusable (push → re-subscribe → gap → push again).
+
+**The patch** removes that one read (marked `// [campfire adaptive delay]`):
+`#f` now gates on `in.enabled` only. Campfire never uses the `"instant"`
+mode, so nothing is lost: a delay push reaches the ring through `#d`
+(`setLatency`) alone — no re-subscribe, no decoder rebuild, no re-anchor.
+The only cost of a raise is the ring parking until it refills to the new
+floor (at most one floor-step of silence, and the raise fires on an
+underrun edge, i.e. silence is already in progress).
+
 ## Semantics and invariants
 
 - **No audio is ever skipped.** Backlog is drained at up to 2.5× speed;
@@ -155,6 +175,8 @@ node third_party/moq-watch/check-worklet.mjs
 # → worklet parses OK, … markers: 11
 grep -c "campfire catch-up" client/node_modules/@moq/watch/player-*.js
 # → 12 (11 worklet markers in the Blob literal + 1 main-bundle marker)
+grep -c "campfire adaptive delay" client/node_modules/@moq/watch/player-*.js
+# → 1 (the #f effect's delay-read removal, 11th main-bundle edit)
 grep -c "campfire catch-up" client/dist/assets/index-*.js
 # → 11 (after npm run build; the main-bundle marker is a comment and the
 #   minifier drops it, the worklet literal survives; dist is embedded into

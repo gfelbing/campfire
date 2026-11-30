@@ -86,6 +86,28 @@ const STOCK_FORMAT_CLEAR = "e.cleanup(() => this.#e.format.set(void 0))";
 const PATCHED_FORMAT_CLEAR =
   "e.cleanup(() => {\n\t\t\t// [campfire publish patch] only clear when the source was removed\n\t\t\tif (!this.in.source.peek()) this.#e.format.set(void 0);\n\t\t})";
 
+// [campfire audio patch] The track-path capture pump drops input quanta
+// whenever the downstream (frame assembly + encode, both on the main
+// thread) backpressures the stream — the `(r.desiredSize ?? 0) > 0` guard
+// silently discards them after the 32-quantum (~85 ms) queue fills. A
+// dropped quantum is a hole in the sample timeline: the chunker's
+// discontinuity check resyncs its origin (discarding the in-flight frame)
+// and the encoder's next-timestamp check (`i !== f`) fires, so every drop
+// burst ends in an Opus `reset()` + `configure()` — an audible crackle
+// burst for every receiver — and the late burst then stalls the
+// receiver's ring (the "hiccup"). Video encode bursts (OpenH264 runs on
+// the same main thread) are the typical trigger. Fix: hold quanta in a
+// pending list while backpressured and drain on pull — samples are never
+// lost, they arrive late instead, which is exactly what the receiver's
+// 4x jitter ring + catch-up drain exist to absorb. The 30 s cap (11250
+// quanta at 48 kHz / 128-sample quanta) bounds memory on a pathological
+// stall: beyond it the timeline is already broken (the receiver
+// re-anchors), so drop the oldest — stock behavior in that case.
+const STOCK_PUMP =
+	"#l(e, t, n) {\n\t\treturn new ReadableStream({ start: (r) => {\n\t\t\tn.event(e.port, \"message\", (e) => {\n\t\t\t\tlet n = e.data, i = n.channels.length;\n\t\t\t\ti && (this.#e.format.peek()?.channelCount !== i && this.#e.format.set({\n\t\t\t\t\tsampleRate: t,\n\t\t\t\t\tchannelCount: i\n\t\t\t\t}), (r.desiredSize ?? 0) > 0 && r.enqueue(n));\n\t\t\t}), e.port.start();\n\t\t} }, { highWaterMark: C });\n\t}";
+const PATCHED_PUMP =
+	"#l(e, t, n) {\n\t\t// [campfire audio] Non-dropping pump: hold quanta while the\n\t\t// downstream backpressures (see patch note). Drained on pull.\n\t\tlet cfq = [], cfdrain = null;\n\t\treturn new ReadableStream({\n\t\t\tstart: (r) => {\n\t\t\t\tcfdrain = () => {\n\t\t\t\t\twhile (cfq.length && (r.desiredSize ?? 0) > 0) r.enqueue(cfq.shift());\n\t\t\t\t};\n\t\t\t\tn.event(e.port, \"message\", (e) => {\n\t\t\t\t\tlet n = e.data, i = n.channels.length;\n\t\t\t\t\ti && (this.#e.format.peek()?.channelCount !== i && this.#e.format.set({\n\t\t\t\t\t\tsampleRate: t,\n\t\t\t\t\t\tchannelCount: i\n\t\t\t\t\t}), cfq.push(n), cfq.length > 11250 && cfq.splice(0, cfq.length - 11250), cfdrain());\n\t\t\t\t}), e.port.start();\n\t\t\t},\n\t\t\tpull: () => cfdrain?.()\n\t\t}, { highWaterMark: C });\n\t}";
+
 // (name, stock, patched, expected stock sites).
 const R = [
   ["stalled catalog pin", STOCK_STALLED, PATCHED_STALLED, 2],
@@ -94,6 +116,7 @@ const R = [
   ["estimate fields", STOCK_FIELDS, PATCHED_FIELDS, 1],
   ["display clear on source swap", STOCK_DISPLAY_CLEAR, PATCHED_DISPLAY_CLEAR, 1],
   ["format clear on source swap", STOCK_FORMAT_CLEAR, PATCHED_FORMAT_CLEAR, 1],
+  ["capture pump non-dropping", STOCK_PUMP, PATCHED_PUMP, 1],
 ];
 
 let file = readFileSync(target, "utf8");
