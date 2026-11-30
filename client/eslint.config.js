@@ -5,7 +5,7 @@ import tseslint from "typescript-eslint";
 // Flat config (ESLint 9+, C13): browser TypeScript, strict tsc already
 // covers the type-level rules — this catches the lint-level ones.
 export default tseslint.config(
-  { ignores: ["dist/"] },
+  { ignores: ["dist/", "dist-e2e/"] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {

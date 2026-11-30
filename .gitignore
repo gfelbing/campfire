@@ -6,6 +6,9 @@
 # justfile task — CI and `just build` rebuild it before cargo runs).
 client/node_modules/
 client/dist/
+# Throwaway e2e outDir (C14 debug hooks): run moq.js/moqn.js against a
+# second server without touching the committed dist / `just dev` state.
+client/dist-e2e/
 
 # Local env / secrets
 .env

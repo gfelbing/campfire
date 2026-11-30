@@ -193,13 +193,25 @@ participant count (P1.3) so the peak is bounded by design.
       every camera source (swap, test frames) at the call's built fps.
       3 unit tests in `budget.test.ts`; the 3-tab e2e is unchanged (it
       builds at the small tier). — `037fc88`
-- [ ] **P1.5 / B4** Stash-and-apply `call_start` re-syncs during
-      "joining" (apply on transition to "in-call").
-- [ ] **P1.6** N-way validation: extend `moq3.js` to N participants
-      (default 3 in CI; `just moq10` local: cap enforced, delay floor ≤ 240
-      ms, re-anchors ≤ 1, no aborted subscriptions). Plus an in-process
-      moq-net N-publisher/N-subscriber loadtest in `tools/loadtest`
-      (SFU-side egress/CPU numbers, no browsers).
+- [x] **P1.5 / B4** Stash-and-apply `call_start` re-syncs during
+      "joining" (apply on transition to "in-call"). Done in `00da0fd`
+      (`pendingResync` in manager.ts, 3 unit tests).
+- [x] **P1.6a** N-way e2e probe + server-side N-way validation.
+      `tools/e2e/moqn.js` (N tabs, default 3; `just moq10` = the 10-way
+      local probe, `--liveness audio` on saturated machines) + the
+      server-side pair-stall fix it exposed: `create_proximity_call` now
+      skips a pair when an existing open call already covers both users
+      (a pair that formed its own call could never merge back —
+      `bubble_joins` only draws call-less users — so simultaneous arrivals
+      stalled in parallel 2-person calls; the new
+      `twelve_at_the_spawn_tile_form_one_capped_call` unit test locks the
+      one-capped-call-plus-bystander-bubble shape). Second finding, filed
+      as follow-up: a lost per-call MoQ session is not re-established by
+      the client (the realtime session survives; the 30 s reconnect window
+      covers presence, not the call session) — a 10-way run caught one
+      publisher stuck until reload. Filed as P1 follow-up. — P1.6a
+- [ ] **P1.6b** In-process moq-net N-publisher/N-subscriber loadtest in
+      `tools/loadtest` (SFU-side egress/CPU numbers, no browsers).
 
 ### P2 — map-based horizontal scale-out prep
 
@@ -246,12 +258,14 @@ identity can cross origins via URL params, no auth-model change.
 ### Sequencing
 
 P0 → P1.1/P1.2/P1.4 (server caps + metrics) → P2.5 (D2 split) → P1.3
-(client threshold + encode budget) → P1.5/P1.6 → P2.1–P2.4 → P2.6.
+(client threshold + encode budget) → P1.5/P1.6a → P1.6b → P2.1–P2.4 → P2.6.
 Cap-first: the targets are *safe* before they're *comfortable*; metrics land
 before sharding prep so the tripwires exist when needed.
 
-**Status: P0 + P1 (caps, metrics, client budget) + P2.5 done; next is
-P1.5/P1.6 (call_start re-sync stash + N-way validation).**
+**Status: P0 + P1 (caps, metrics, client budget, re-sync stash, N-way
+validation) + P2.5 done; next is P1.6b (in-process MoQ loadtest), then
+P2.1–P2.4. Follow-ups: client MoQ-session re-establishment (P1.6a finding),
+zone-call re-creation flap.**
 
 ### P1 follow-up debt (discovered during P2.5)
 - **Zone-call re-creation flap.** A zone call that drops to one
