@@ -75,5 +75,18 @@ jobs:
           helm package deploy/helm/campfire \
             --version "$version" --app-version "$version" --destination out
 
+      # GHCR occasionally races its own manifest write and fails the final
+      # tag with "sha256:...: not found"; retry with a short backoff.
       - name: Push the chart to GHCR
-        run: helm push out/*.tgz "oci://${{ env.REGISTRY }}/${{ github.repository_owner }}/helm"
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if helm push out/*.tgz "oci://${{ env.REGISTRY }}/${{ github.repository_owner }}/helm"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              delay=$((attempt * 5))
+              echo "Helm push failed (attempt $attempt/5); retrying in ${delay}s..."
+              sleep "$delay"
+            fi
+          done
+          exit 1
