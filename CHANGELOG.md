@@ -4,6 +4,79 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.31] — 2026-12-01
+
+The full-house release: campfire now has designed capacity — 100 users
+per map, 10 per call — with the encode budget, the metrics and the
+re-admission rules that keep a full map (and a full call) fast instead
+of merely alive.
+
+### Added
+
+- Room and call caps (`--room-cap` / `--call-cap`, defaults 100 and 10):
+  a full map refuses new joins, and a full call leaves the eleventh
+  bystander out — when a seat frees (a walker-out, a hangup) the nearest
+  eligible bystander inside the call's area is re-admitted on the next
+  tick, one joiner per tick (the roster broadcast stays ordered and
+  trickle-paced).
+- The metrics that make the caps observable: `campfire_users_by_room`
+  and `campfire_call_participants` gauges, scraped from the world on the
+  existing 50 ms tick, and a `campfire_tick_seconds` histogram — the
+  tripwires the scale-out runbook sizes against.
+- An N-way MoQ scale probe (`tools/e2e/moqn.js`, `just moqn`,
+  `just moq10`): N tabs join one room, form the bubble call, and the
+  hold asserts cap enforcement (client roster and the server gauge
+  agree), the 240 ms delay-floor ceiling and subscription liveness. At
+  10-way on a saturated box it runs with `--liveness audio`: a tab that
+  is permanently behind the live edge drops every video frame by design,
+  so video is reported, not gated.
+
+### Changed
+
+- The uplink encode budget is tiered by call size at build time: a
+  large call (6+) drops to the reduced video tier, and a full call (10)
+  goes voice-only — 10 streams per tab (1 encode + 9 software decodes)
+  is what the e2e showed a laptop cannot keep live, and voice is the
+  product's floor. The tier is chosen once, when the call (or
+  screen-share) pipeline is built, from the roster then known — never
+  retuned live, because any encoder re-config rewrites the published
+  catalog and aborts every receiver's subscription. `VOICE_ONLY_AT`
+  moved 9 → 10 so a call can actually fill to the cap (10) with video
+  still on, and only then goes voice-only.
+- `client/src/call/moq.ts` split (1901 → 754 lines): the shared types
+  moved to `call/types.ts`, the downlink pipelines and their watchdogs
+  to `call/downlink.ts` — a byte-verbatim move, behavior unchanged, and
+  the shape that makes the next receiver-side work (MoQ-session
+  re-establishment) tractable.
+
+### Fixed
+
+- Simultaneous arrivals at the same spot no longer deadlock in parallel
+  two-person calls: `create_proximity_call` paired bystanders before
+  `bubble_joins` could absorb them, and joins only draw users who are in
+  no call — so a pair that formed its own call could never merge back
+  (twelve users at the spawn tile used to settle in six 2-person calls
+  instead of one capped call). A pair now forms a new call only when no
+  existing open call already covers both users; the over-cap pair still
+  gets its own bubble. Locked by a 12-user unit test (one capped call
+  plus the bystander bubble, with walk-out / walk-back re-admission).
+- A `call_start` re-sync that arrives while the join media prompt is
+  still open is stashed and applied when the media resolves, instead of
+  being dropped: the old code entered with the stale roster and ticket
+  from the first `call_start`, and a re-sync during the prompt (a
+  participant moved, a zone call re-created) left the late joiner out of
+  the published media. A call that ends during the prompt now resets the
+  manager instead of entering a call that no longer exists.
+- Parked reconnect identities expire on the tick: `World.left` kept a
+  30 s reconnect slot per disconnected user until that user rejoined, so
+  a map with churning connections grew the slot table unboundedly. The
+  50 ms tick now sweeps expired entries.
+- The SSE fallback relay is rate-limited like the WebTransport path —
+  it was the one unthrottled ingress to the world loop.
+- A failed command write (movement, rotation, chat) is now treated as
+  transport death: the write's rejection used to be swallowed, so a
+  half-dead WebTransport looked alive until the read side gave up.
+
 ## [0.0.30] — 2026-11-30
 
 The patient listener release: when a receiver's audio ring starves — the
