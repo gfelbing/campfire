@@ -70,7 +70,7 @@ external dependency.
 3. `GET /api/v1/maps` lists the maps; the map JSON comes from
    `GET /api/v1/maps/<map path>`.
 4. `new WebTransport("…/wt")` → `{"t":"join","room":…,"name":…}` on a stream →
-   `{"t":"hello", …}` with the room state, chat history, call roster and a
+   `{"t":"hello", …}` with the room state, call roster and a
    reconnect token.
 5. Movement goes out as datagrams at up to 15 Hz; each tick the server
    broadcasts one batched datagram (≤ 1200 B) per room.

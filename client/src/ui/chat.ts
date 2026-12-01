@@ -1,15 +1,17 @@
-// Chat panel: history, live lines, typing indicator, input (docs/arch/client.md).
+// Chat panel: live lines, typing indicator, input (docs/arch/client.md).
 // Two instances (issues.md #2): the room-wide chat and the bubble-local
 // chat; each sends with its scope and reports new foreign lines to its
-// unread indicator.
+// unread indicator. Campfire keeps no chat history: a panel shows only
+// messages received while mounted, and the bubble panel clears when the
+// call ends.
 
 import type { ChatMsg, ChatScope } from "../net/types";
 
 export interface ChatUI {
-  /** Append one live chat line (also used for history). */
+  /** Append one live chat line. */
   add(m: ChatMsg, myId: string): void;
-  /** Seed the list with the room's history. */
-  history(msgs: ChatMsg[], myId: string): void;
+  /** Remove all lines (the bubble chat clears when the call ends). */
+  clear(): void;
   /** Append a local system line (errors, status). */
   system(text: string): void;
   /** Someone started/stopped typing. */
@@ -69,8 +71,8 @@ export function createChat(
     if (notify && m.from !== myId) opts.onActivity?.(m);
   };
 
-  const history = (msgs: ChatMsg[], myId: string): void => {
-    for (const m of msgs) add(m, myId, false);
+  const clear = (): void => {
+    list.textContent = "";
   };
 
   const system = (text: string): void => line("system", null, text);
@@ -107,5 +109,5 @@ export function createChat(
     }
   });
 
-  return { add, history, system, typing, scope };
+  return { add, clear, system, typing, scope };
 }

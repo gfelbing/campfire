@@ -258,8 +258,6 @@ async function main(): Promise<void> {
       for (const u of h.users) world.manager.setStatus(u.id, u.status ?? "online");
       if (me) world.local.setStatus(me.status ?? "online");
       refreshUsersHook();
-      chat?.history(h.chat, h.you);
-      bubbleChat?.history(h.call_chat ?? [], h.you);
       sidebar.setUserCount(roster.size);
       manager.setSelfId(h.you);
       presence.setUsers(h.users, new Set(h.call.map((u) => u.id)));
@@ -398,7 +396,8 @@ async function main(): Promise<void> {
     },
   });
   // Bubble chat (issues.md #2): a second channel that exists only while in
-  // a call; it sends with the `call` scope and shows the call history.
+  // a call; it sends with the `call` scope and is cleared when the call
+  // ends (campfire keeps no chat history).
   bubbleChat = createChat(
     sidebar.pane("bubble"),
     (t, scope) => conn.sendChat(t, scope),
@@ -421,8 +420,10 @@ async function main(): Promise<void> {
     onPhase: (ph) => {
       callUI.setPhase(ph);
       header.setInCall(ph.p === "in-call" || ph.p === "joining");
-      // The bubble chat exists only while in a call (issues.md #2).
+      // The bubble chat exists only while in a call (issues.md #2) and is
+      // cleared when the call ends, so each call starts with a fresh panel.
       sidebar.setBubbleVisible(ph.p === "in-call");
+      if (ph.p !== "in-call") bubbleChat?.clear();
     },
     onLocalStream: (s) => callUI.setLocalStream(s),
     onLocalLevel: (level) => callUI.setLocalLevel(level),

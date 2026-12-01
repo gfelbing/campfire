@@ -1,4 +1,4 @@
-//! In-memory world state: map registry, rooms, users, movement, chat history.
+//! In-memory world state: map registry, rooms, users, movement.
 //!
 //! A single [`World`] behind `Arc<Mutex<..>>` is plenty for Phase 3: the lock
 //! is held only for short, non-awaiting mutations. A 50 ms tick task
@@ -8,7 +8,7 @@
 
 pub mod call;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,8 +19,6 @@ use campfire_protocol::{
 };
 use rand::Rng as _;
 
-/// Maximum chat lines kept per room (docs/arch/protocol.md).
-const CHAT_HISTORY: usize = 100;
 /// Users per room (docs/ops/README.md).
 pub const DEFAULT_ROOM_CAP: usize = 100;
 /// Maximum participants per call (docs/ops/README.md): over-cap bystanders
@@ -112,15 +110,10 @@ struct LeftEntry {
     left_at: Instant,
 }
 
-/// One room (one map): presence + chat history + the in-flight calls.
+/// One room (one map): presence + the in-flight calls.
 #[derive(Default)]
 struct Room {
     users: HashMap<UserId, Member>,
-    /// Room-wide chat history (issues.md #2).
-    chat: VecDeque<ChatMsg>,
-    /// Bubble-local chat history (issues.md #2): messages sent inside
-    /// calls, visible only while in a call.
-    chat_call: VecDeque<ChatMsg>,
     /// The room's calls (docs/arch/protocol.md): at most one proximity bubble
     /// (`zone: None`) plus one call per occupied jitsi zone. A user is in
     /// at most one call at a time.
@@ -411,8 +404,6 @@ impl World {
                 you: id.clone(),
                 token: member.token.clone(),
                 users: user_snapshot(room_entry, Some(map)),
-                chat: Self::chat_for(room_entry, &id),
-                call_chat: Self::chat_call_for(room_entry),
                 ticket,
             };
             return Ok(joined);
@@ -476,8 +467,6 @@ impl World {
                 you: id.clone(),
                 token: token_out,
                 users: user_snapshot(room_entry, Some(map)),
-                chat: Self::chat_for(room_entry, &id),
-                call_chat: Self::chat_call_for(room_entry),
                 ticket: None,
             };
             for (uid, m) in &room_entry.users {
@@ -544,8 +533,6 @@ impl World {
             you: id.clone(),
             token,
             users: user_snapshot(room_entry, Some(map)),
-            chat: Self::chat_for(room_entry, &id),
-            call_chat: Self::chat_call_for(room_entry),
             call: room_entry
                 .calls
                 .iter()
@@ -833,9 +820,10 @@ impl World {
         }
     }
 
-    /// Send a chat message (issues.md #2): scope `room` reaches everyone in
-    /// the room; scope `call` reaches only the sender's call's participants
-    /// and is kept in the room's bubble-chat history. A `call` message from
+    /// Send a chat message: scope `room` reaches everyone in the room;
+    /// scope `call` reaches only the sender's call's participants. Nothing is
+    /// stored — campfire keeps no chat history, so a message is delivered to
+    /// whoever is present and gone with the session. A `call` message from
     /// someone not in a call degrades to the room chat (the client only
     /// sends `call` while in a call, so this is a safety net).
     pub fn broadcast_chat(&self, room: &str, msg: ChatMsg) {
@@ -852,10 +840,6 @@ impl World {
         };
         match msg.scope {
             ChatScope::Room => {
-                entry.chat.push_back(msg.clone());
-                while entry.chat.len() > CHAT_HISTORY {
-                    entry.chat.pop_front();
-                }
                 let wire = build(&msg);
                 for m in entry.users.values() {
                     let _ = m.tx.try_send(wire.clone());
@@ -872,10 +856,6 @@ impl World {
                     None => {
                         let mut msg = msg;
                         msg.scope = ChatScope::Room;
-                        entry.chat.push_back(msg.clone());
-                        while entry.chat.len() > CHAT_HISTORY {
-                            entry.chat.pop_front();
-                        }
                         let wire = build(&msg);
                         for m in entry.users.values() {
                             let _ = m.tx.try_send(wire.clone());
@@ -883,10 +863,6 @@ impl World {
                         return;
                     }
                 };
-                entry.chat_call.push_back(msg.clone());
-                while entry.chat_call.len() > CHAT_HISTORY {
-                    entry.chat_call.pop_front();
-                }
                 let wire = build(&msg);
                 for uid in call_participants {
                     if let Some(m) = entry.users.get(&uid) {
@@ -895,18 +871,6 @@ impl World {
                 }
             }
         }
-    }
-
-    /// The room-wide chat history for `hello` (issues.md #2).
-    fn chat_for(entry: &Room, _uid: &str) -> Vec<ChatMsg> {
-        entry.chat.iter().cloned().collect()
-    }
-
-    /// The bubble-chat history for `hello` (issues.md #2): the room's call
-    /// messages. Only carried by the bubble channel, which exists while in
-    /// a call.
-    fn chat_call_for(entry: &Room) -> Vec<ChatMsg> {
-        entry.chat_call.iter().cloned().collect()
     }
 
     /// Relay a typing indicator to everyone except the typer.
@@ -1683,10 +1647,6 @@ pub struct Joined {
     pub token: String,
     /// Everyone in the room, including the joiner.
     pub users: Vec<UserState>,
-    /// Last chat lines of the room.
-    pub chat: Vec<ChatMsg>,
-    /// The room's bubble-chat history (issues.md #2).
-    pub call_chat: Vec<ChatMsg>,
     /// The room's current call participants (empty when no call is running).
     pub call: Vec<UserBrief>,
     /// The joiner's media ticket when they are in an active call
@@ -2348,7 +2308,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_echoes_to_everyone_and_keeps_history() {
+    fn chat_echoes_to_everyone() {
         let world = World::new(test_maps());
         let (tx_a, mut rx_a) = channel();
         let (dtx_a, _) = datagram_channel();

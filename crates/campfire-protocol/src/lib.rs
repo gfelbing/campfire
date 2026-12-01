@@ -127,7 +127,8 @@ pub enum ChatScope {
     Call,
 }
 
-/// A chat message (history entries and live events share this shape).
+/// A chat message (live events; campfire keeps no chat history — messages
+/// are delivered to whoever is present and gone with the session).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMsg {
     pub from: String,
@@ -245,12 +246,6 @@ pub enum ServerMsg {
         /// dropped connection to restore this identity (docs/arch/protocol.md).
         token: String,
         users: Vec<UserState>,
-        chat: Vec<ChatMsg>,
-        /// The room's bubble-chat history (issues.md #2): messages sent
-        /// inside calls. Absent/empty on older clients' view; the bubble
-        /// channel only shows while in a call.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        call_chat: Vec<ChatMsg>,
         /// The room's current call participants (empty when no call is
         /// running): the authoritative catch-up for badges and mid-call
         /// rejoin (docs/arch/protocol.md).
@@ -434,20 +429,6 @@ mod tests {
                 bottom: Some(4),
                 top: Some(2),
                 status: Some(Status::Away),
-            }],
-            chat: vec![ChatMsg {
-                from: "u_77ab".into(),
-                name: "jules".into(),
-                text: "welcome!".into(),
-                ts: 1_762_410_000,
-                scope: ChatScope::Room,
-            }],
-            call_chat: vec![ChatMsg {
-                from: "u_77ab".into(),
-                name: "jules".into(),
-                text: "(in the bubble) hello?".into(),
-                ts: 1_762_410_005,
-                scope: ChatScope::Call,
             }],
             call: vec![UserBrief {
                 id: "u_77ab".into(),

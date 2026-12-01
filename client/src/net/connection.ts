@@ -24,10 +24,6 @@ export interface ConnHandlers {
     room: string;
     token: string;
     users: UserState[];
-    chat: ChatMsg[];
-    /** The room's bubble-chat history (issues.md #2); only shown while in
-     *  a call. */
-    call_chat?: ChatMsg[];
     call: UserBrief[];
     /** Media ticket for an active call (reconnect catch-up, docs/arch/moq-sfu.md
      *  §7). Present only when the user is in a call. */

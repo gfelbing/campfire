@@ -6,7 +6,7 @@
 //! QUIC** against the real server stack: join → hello, presence broadcast,
 //! chat echo, typing relay, leave notification, per-session rate limits,
 //! validation errors, and datagram tolerance (Phase 2), plus movement
-//! validation with datagram fan-out and chat history for a third joiner
+//! validation with datagram fan-out and live-only chat for a third joiner
 //! (Phase 3).
 
 use std::net::SocketAddr;
@@ -153,7 +153,6 @@ async fn join_hello_presence_chat_typing_leave() {
         you: a_id,
         room,
         users,
-        chat,
         ..
     } = a.recv().await
     else {
@@ -163,7 +162,6 @@ async fn join_hello_presence_chat_typing_leave() {
     assert_eq!(users.len(), 1, "hello should contain only alice");
     assert_eq!(users[0].id, a_id);
     assert_eq!(users[0].name, "alice");
-    assert!(chat.is_empty());
 
     // Bob joins the same room: hello carries both users.
     let mut b = TestClient::connect(addr).await;
@@ -407,9 +405,10 @@ async fn datagrams_are_drained_without_breaking_the_session() {
 
 /// Phase 3 acceptance test (docs/dev/testing.md): two in-process clients join the same
 /// room, move, and each receives the other's deltas; an invalid move is
-/// rejected; chat round-trips with history for a third joiner.
+/// rejected; chat round-trips live — a third joiner gets no history, only
+/// messages sent while they are there.
 #[tokio::test]
-async fn movement_relay_invalid_move_rejected_chat_history() {
+async fn movement_relay_invalid_move_rejected_chat_live_only() {
     let (addr, _root) = start_server().await;
 
     let (mut a, a_id) = join(addr, "office", "alice").await;
@@ -476,7 +475,33 @@ async fn movement_relay_invalid_move_rejected_chat_history() {
         "alice must see bob at his new position"
     );
 
-    // Chat round-trip; the third joiner gets the history.
+    // Carol joins: her hello lists everyone but carries no chat (campfire
+    // keeps no history) — only messages sent while she is present reach her.
+    let mut c = TestClient::connect(addr).await;
+    c.send(&ClientMsg::Join {
+        room: "office".into(),
+        name: "carol".into(),
+        avatar: None,
+        token: None,
+        status: None,
+    })
+    .await;
+    let ServerMsg::Hello { users, .. } = c.recv().await else {
+        panic!("expected hello for carol");
+    };
+    assert_eq!(users.len(), 3, "carol's hello lists all three users");
+    // Alice and bob learn about carol (drained before the chat lines).
+    let ServerMsg::Joined { user } = a.recv().await else {
+        panic!("expected carol's joined event at alice");
+    };
+    assert_eq!(user.name, "carol");
+    let ServerMsg::Joined { user } = b.recv().await else {
+        panic!("expected carol's joined event at bob");
+    };
+    assert_eq!(user.name, "carol");
+
+    // Chat round-trip (live only): everyone present — sender included —
+    // sees every line.
     a.send(&ClientMsg::Chat {
         text: "hey".into(),
         scope: ChatScope::Room,
@@ -487,40 +512,21 @@ async fn movement_relay_invalid_move_rejected_chat_history() {
         scope: ChatScope::Room,
     })
     .await;
-    let ServerMsg::Chat { from, text, .. } = a.recv().await else {
-        panic!("expected chat echo at alice");
-    };
-    assert_eq!((from.as_str(), text.as_str()), (a_id.as_str(), "hey"));
-    let ServerMsg::Chat { from, text, .. } = b.recv().await else {
-        panic!("expected chat echo at bob");
-    };
-    assert_eq!((from.as_str(), text.as_str()), (a_id.as_str(), "hey"));
-    let ServerMsg::Chat { from, text, .. } = a.recv().await else {
-        panic!("expected chat echo at alice");
-    };
-    assert_eq!((from.as_str(), text.as_str()), (b_id.as_str(), "yo"));
-    let ServerMsg::Chat { from, text, .. } = b.recv().await else {
-        panic!("expected chat echo at bob");
-    };
-    assert_eq!((from.as_str(), text.as_str()), (b_id.as_str(), "yo"));
+    for (rx, who) in [(&mut a, "alice"), (&mut b, "bob"), (&mut c, "carol")] {
+        let ServerMsg::Chat { from, text, .. } = rx.recv().await else {
+            panic!("expected chat at {who}");
+        };
+        assert_eq!((from.as_str(), text.as_str()), (a_id.as_str(), "hey"));
+    }
+    for (rx, who) in [(&mut a, "alice"), (&mut b, "bob"), (&mut c, "carol")] {
+        let ServerMsg::Chat { from, text, .. } = rx.recv().await else {
+            panic!("expected chat at {who}");
+        };
+        assert_eq!((from.as_str(), text.as_str()), (b_id.as_str(), "yo"));
+    }
 
-    let mut c = TestClient::connect(addr).await;
-    c.send(&ClientMsg::Join {
-        room: "office".into(),
-        name: "carol".into(),
-        avatar: None,
-        token: None,
-        status: None,
-    })
-    .await;
-    let ServerMsg::Hello { users, chat, .. } = c.recv().await else {
-        panic!("expected hello for carol");
-    };
-    assert_eq!(users.len(), 3, "carol's hello lists all three users");
-    let texts: Vec<&str> = chat.iter().map(|m| m.text.as_str()).collect();
-    assert_eq!(
-        texts,
-        vec!["hey", "yo"],
-        "carol's hello carries the chat history"
-    );
+    // Nothing is replayed late: both senders are stationary (movement rides
+    // datagrams, not the stream), so carol's stream stays quiet.
+    let stale = tokio::time::timeout(Duration::from_millis(300), c.recv()).await;
+    assert!(stale.is_err(), "no pre-join chat history may be replayed");
 }

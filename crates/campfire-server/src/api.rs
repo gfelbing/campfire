@@ -597,8 +597,6 @@ async fn fallback_event(
                         token: joined.token,
                         room: room.clone(),
                         users: joined.users,
-                        chat: joined.chat,
-                        call_chat: joined.call_chat,
                         call: joined.call,
                         ticket: joined.ticket,
                     });

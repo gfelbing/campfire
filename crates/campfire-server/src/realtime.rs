@@ -432,8 +432,6 @@ fn dispatch(
                         token: joined.token,
                         room,
                         users: joined.users,
-                        chat: joined.chat,
-                        call_chat: joined.call_chat,
                         call: joined.call,
                         ticket: joined.ticket,
                     };

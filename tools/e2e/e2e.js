@@ -54,6 +54,9 @@ const NAME_A = `e2ea-${STAMP}`;
 const NAME_B = `e2eb-${STAMP}`;
 const BROWSER = arg("browser", "brave");
 const ROOM = arg("room", "island");
+// The dev cert's SPKI pin and the forced-QUIC origin both derive from the
+// target URL (a throwaway e2e server can sit on any port).
+const QUIC_ORIGIN = new URL(URL_BASE).host;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -126,7 +129,7 @@ const userCount = (page) =>
       // devCertSpki above).
       ...(devCertSpki() ? [`--ignore-certificate-errors-spki-list=${devCertSpki()}`] : []),
       // Force the HTTP/3 path (the dev server has no Alt-Svc history).
-      "--origin-to-force-quic-on=localhost:8443",
+      `--origin-to-force-quic-on=${QUIC_ORIGIN}`,
       "--enable-features=WebTransportAllowThreaded",
     ],
   });

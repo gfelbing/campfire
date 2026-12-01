@@ -80,10 +80,6 @@ export type ServerMsg =
        *  identity after a dropped connection. */
       token: string;
       users: UserState[];
-      chat: ChatMsg[];
-      /** The room's bubble-chat history (issues.md #2); only shown while
-       *  in a call. */
-      call_chat?: ChatMsg[];
       /** The room's current call participants (empty when no call) — the
        *  authoritative catch-up so a reconnected client knows whether the
        *  call survived the drop. */

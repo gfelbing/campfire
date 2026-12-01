@@ -19,7 +19,7 @@ JSON lines (join/leave, chat, typing, call state, keepalive, errors);
 {"t":"ping"}                                 // keepalive: resets the idle timeout
 
 // server → client (stream)
-{"t":"hello", "you":"u_…", "room":"office", "token":"…", "users":[…], "chat":[…], "call":[…]}
+{"t":"hello", "you":"u_…", "room":"office", "token":"…", "users":[…], "call":[…]}
 {"t":"joined"/"left"} {"t":"chat", …} {"t":"typing", …} {"t":"error","code":"…"}
 {"t":"call_start", "participants":[…], "zone":"MeetingRoom", "ticket":"…"}
 {"t":"call_leave","id":"u_…", "zone":"…"} {"t":"call_end","reason":"last_left","zone":"…"}
@@ -38,6 +38,11 @@ JSON lines (join/leave, chat, typing, call state, keepalive, errors);
   per occupied jitsi zone plus the proximity bubble).
 - `ticket` rides `call_start` per participant ([`moq-sfu.md`](moq-sfu.md)) and
   admits the media session at `/moq`.
+- Chat is **live-only**: a message reaches the recipients present at that
+  moment (room scope: everyone in the room; `call` scope: the sender's call
+  participants only) and is not stored. A session never sees messages from
+  before it joined, and the bubble chat panel clears when the call ends —
+  campfire is deliberately not a chat tool.
 - `error` is the rejection catalogue: bad room, full room, not authenticated,
   not a participant, or a call already in progress.
 
