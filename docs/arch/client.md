@@ -7,7 +7,10 @@ into the server binary; `just dev` serves `client/dist` from disk instead.
 client/src/
 ├── world/    # mapdata.ts (Tiled subset), render.ts (sprites + bubble), avatars.ts
 ├── net/      # WebTransport + SSE fallback, reconnect, token persistence
-├── call/     # MoQ media (uplink + downlink), getUserMedia, bubble state machine
+├── call/     # MoQ media: manager.ts (bubble state machine), moq.ts (session +
+│             # uplink), downlink.ts (downlink + watchdogs), types.ts, media.ts
+│             # (getUserMedia), budget.ts (participant-adaptive encode tiers),
+│             # callui.ts (theater), speaking.ts / sound.ts
 ├── input/    # keyboard (walk 6 tiles/s, run 12)
 └── ui/       # boot overlay, chat, presence, call theater
 ```

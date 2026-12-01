@@ -10,6 +10,7 @@
 | [`arch/moq-sfu.md`](arch/moq-sfu.md) | the MoQ SFU media architecture: media model, fan-out, tickets, client pipelines |
 | [`dev/README.md`](dev/README.md) | developing: prerequisites, dev loop, `just` tasks, repository layout |
 | [`dev/testing.md`](dev/testing.md) | test suites: unit, integration, E2E, load — and how to run them |
+| [`dev/improvement-plan.md`](dev/improvement-plan.md) | the scale-out plan (100 users/map, 10/call): status, audit findings, follow-ups |
 | [`ops/README.md`](ops/README.md) | deployment/administration: Docker, Helm, TLS, auth, metrics, logs, limits |
 | [`ops/maps.md`](ops/maps.md) | building maps with Tiled: ids, zones, collision, starter kit |
 | [`../deploy/helm/campfire/README.md`](../deploy/helm/campfire/README.md) | the Helm chart: values, requirements, TLS notes |

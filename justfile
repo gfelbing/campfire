@@ -210,13 +210,14 @@ moq-e2e *args:
 
 # N-way scale e2e (P1.6, docs/dev/improvement-plan.md): N tabs in one
 # bubble — cap enforcement, delay floor ≤ 240 ms, re-anchors ≤ 1, no
-# aborted subscriptions during the hold. Defaults: 3 tabs (CI), 20 s
-# hold. `just moqn -- --n 11` probes the cap with a bystander.
+# aborted subscriptions during the hold. Defaults: 3 tabs, 20 s hold.
+# `just moqn -- --n 11` probes the cap with a bystander.
 moqn *args:
 	node tools/e2e/moqn.js --browser "$(command -v brave || command -v chromium || echo chromium)" "$@"
 
 # The 10-way scale probe (P1.6): the call cap. 10 tabs × (1 encode + 9
-# software decodes) at 320×240. `--liveness audio`: a saturated machine
+# software decodes), probe video 160×120 (moqn.js scales it down with N so a
+# dev box can sustain the decodes). `--liveness audio`: a saturated machine
 # falls behind the live edge and live playback drops every video frame
 # by design — the audio clock carries the delay/re-anchor/abort gates.
 moq10:
