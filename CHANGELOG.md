@@ -4,6 +4,50 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.32] — 2026-12-02
+
+The no-chat release: campfire is a place to meet, not a chat tool.
+Chat is now ephemeral end to end — the server stores no history, a
+late joiner sees nothing, and the bubble chat dies with the call —
+and every dependency line (client, e2e harness, crates.io, the four
+vendored forks) was re-verified and re-pinned.
+
+### Changed
+
+- Chat is live-only: the `chat` / `call_chat` fields are removed from
+  the `hello` wire message rather than merely emptied, the server
+  still relays each message to the present members (room scope:
+everyone, call scope: the call's participants) but stores nothing —
+  no per-room deques, no `CHAT_HISTORY` cap — so a joiner's `hello`
+  carries no history and a reconnect replays nothing. The bubble chat
+  panel clears the moment the call ends, so every new bubble starts
+  with an empty panel. The two scopes (`ChatScope`) and the rate
+  limit are unchanged. The headless suite's forced-QUIC origin now
+  derives from `--url`, so the browser suites can run against a
+  throwaway server on any port.
+- The e2e harness moves to puppeteer-core 26 (app, MoQ and N-way
+  suites green on it), and the client picks up the current lines
+  within its pins (vite 8.4.1, globals 17.15.0). A TypeScript 7.0
+  bump was tried and reverted: typescript-eslint does not support TS
+  7.0 (support is tracked for 7.1), so the client stays on 6.0.3.
+- The crates.io tree bumps to its highest compatible set — 16 crates:
+  http 1.6.0, rustls 0.23.47, jiff 1.1.0, the clap/anstyle line
+  (anstream, anstyle, anstyle-parse, anstyle-query, anstyle-wincon,
+  colorchoice), pin-project-lite 0.2.19, sha2, generator, and the new
+  windows-sys/windows-link pair. The two held back are deliberate
+  major pins (web-transport-trait 0.4, rustls 0.23).
+- The four vendored forks were re-verified against upstream: all four
+  upstream lines (h3-quinn 0.0.10, moq-net 0.3.24, @moq/publish
+  0.5.6, @moq/watch 0.6.6) remain the newest releases, and the local
+  fixes (the h3-quinn teardown panic, the moq-net announce
+  registration and live-edge serving budget, the two JS bundle
+  patches) are still unshipped, so the forks stand as vendored. Both
+  Rust `PATCH.md` freshness notes were re-dated with what the check
+  found, including upstream moq's post-0.3.24 redesign of the lite
+  wire (lite-05/06/07, the crate moved to `rs/moq-net`) — migrating
+  the SFU off the 0.3.x wire is a separate project, not a fork
+  update.
+
 ## [0.0.31] — 2026-12-01
 
 The full-house release: campfire now has designed capacity — 100 users
