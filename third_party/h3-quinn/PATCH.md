@@ -38,9 +38,10 @@ Re-vendor when the workspace bumps h3/h3-quinn: download the new crate
 and re-apply the patch above (or drop it if the new version already carries
 it).
 
-## Freshness (2026-11-18)
+## Freshness (2026-12-02)
 
-Checked against hyperium/h3 master: the fix is there upstream (the cached
-`id` field and the deferred `pending_stop`), but crates.io's latest
-release is still 0.0.10 (May 2025) — nothing released carries it. The
-fork stays until a release line does.
+Checked against hyperium/h3 master: the fix is still there (the cached
+`id` field and the `pending_stop` deferral in `h3-quinn/src/lib.rs`; the
+repository moved the crate from `crates/h3-quinn/` to `h3-quinn/`), but
+crates.io's latest release is still 0.0.10 (May 2025) — nothing released
+carries it. The fork stays until a release line does.

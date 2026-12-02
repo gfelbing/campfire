@@ -61,8 +61,12 @@ With both arms identical the upstream fallback constant
 `MAX_SAFE_AGE_MS` became dead code; it is removed (its doc comment
 lives on in the rewritten `serving_max_age` doc).
 
-## Freshness (2026-11-30)
+## Freshness (2026-12-02)
 
-0.3.24 is the newest crates.io release. Re-vendored from that release and
-re-applied the announce-init, live-edge serving-budget, and `try_update`
-patches above; 0.3.24 does not include any of them.
+0.3.24 remains the newest crates.io release of the 0.3.x line, and it
+includes none of the patches above, so the fork stands as vendored.
+Upstream master has since moved to a breaking redesign of the lite wire
+(lite-05/06/07; the crate moved from `crates/moq-net` to `rs/moq-net`
+in the repo restructure); migrating the SFU off the 0.3.x wire is a
+separate project, not a fork update. Re-check the release line before
+the next bump.
