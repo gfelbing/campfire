@@ -9,7 +9,8 @@ import * as Net from "@moq/net";
  *  one reference to it). */
 export type MoqSession = Awaited<ReturnType<typeof Net.Connection.connect>>;
 
-/** Options for one call session. */
+/** Options for one call session (the video session; the audio session
+ *  has its own, `AudioCallOpts`). */
 export interface MoqCallOpts {
   /** Full `/moq/{ticket}` URL. */
   url: string;
@@ -17,16 +18,15 @@ export interface MoqCallOpts {
   name: string;
   /** Room name (downlink paths `call/<room>/<peer-id>.hang`). */
   room: string;
-  /** The local media to publish (the manager's `localStream`). */
+  /** The local media to publish (the manager's `localStream`; the video
+   *  session uses its video track — the audio track rides the audio
+   *  session, audio.ts). */
   stream: MediaStream;
   /** Call roster size at start (us included): the uplink budget tier is
    *  chosen from it at encoder build time (P1.3, budget.ts). */
   participants?: number;
   /** Log lines for the call UI. */
   onLog: (text: string) => void;
-  /** A participant's audio level (0-255 average of the frequency bins,
-   *  10 Hz; the call UI's "speaking" pulse). */
-  onLevel?: (id: string, level: number) => void;
   /** A participant's downlink changed state (the manager re-pushes the
    *  roster so the UI tile flips "subscribing…" → "live"). */
   onDownlinkChange?: (id: string, status: DownlinkStatus) => void;
@@ -36,40 +36,76 @@ export interface MoqCallOpts {
   onEnded?: () => void;
 }
 
+/** Options for the audio session (audio.ts) — the participant's
+ *  dedicated audio connection (docs/dev/latency-optimization.md §11). */
+export interface AudioCallOpts {
+  /** Full `/moq/{ticket}` URL (its own ticket: one session per ticket).
+   */
+  url: string;
+  /** Our audio hang path: `call/<room>/<user-id>.a.hang`. */
+  name: string;
+  /** Room name (downlink paths `call/<room>/<peer-id>.a.hang`). */
+  room: string;
+  /** The local media (the manager's `localStream`; the audio track is
+   *  published on the session's own hang). */
+  stream: MediaStream;
+  /** Log lines for the call UI. */
+  onLog: (text: string) => void;
+  /** A participant's audio level (0-255 average of the frequency bins,
+   *  10 Hz; the call UI's "speaking" pulse). */
+  onLevel?: (id: string, level: number) => void;
+  /** A participant's audio downlink changed state (the manager re-pushes
+   *  the roster so the UI tile flips "subscribing…" → "live"). */
+  onDownlinkChange?: (id: string, status: DownlinkStatus) => void;
+  /** The audio session closed unexpectedly (network drop, server
+   *  close). Not called for a clean `stop()` — the manager uses it to
+   *  request a fresh ticket and restart the session mid-call. */
+  onEnded?: () => void;
+}
+
 /** Downlink pipeline status, from the watch broadcast. */
 export type DownlinkStatus = "subscribing" | "live" | "offline";
 
-/** What the manager reads per downlink (roster views + debug hook). */
+/** What the manager reads per VIDEO downlink (roster views + debug
+ *  hook; the audio side lives in `AudioDownView`). */
 export interface DownlinkView {
   status: DownlinkStatus;
   /** Canvas the camera rendition paints into. */
   canvas: HTMLCanvasElement;
-  /** Canvas the screen rendition paints into (blank until the peer shares). */
+  /** Canvas the screen rendition paints into (blank until the peer
+   *  shares). */
   screenCanvas: HTMLCanvasElement;
   /** Decoded frames, camera and screen (debug/e2e). */
   frames: number;
   screenFrames: number;
-  /** Encoded audio bytes received (debug/e2e). */
-  audioBytes: number;
-  /** How far playback trails wall-clock time, ms — the **playout**
-   *  position (audio ring playhead; what you hear), not the arrival lag:
-   *  the old arrival-based number hid the backlog the playhead holds
-   *  (docs/dev/latency-optimization.md §9.1). Computed from the root
-   *  catalog's `clock` (see `delayOf`), not `out.reference`: the wire
-   *  timestamps are the *publisher's* page clock, so `out.reference`
-   *  anchors each viewer to its own load time and two tabs of the same
-   *  stream disagreed by seconds (observed +5 s vs -4.3 s). Falls back
-   *  to the arrival-based formula when the playhead has not started. */
-  delay: number;
   /** Same, on the video clock (camera/screen; the presented frame's
-   *  timestamp — the video playhead). The two media drift freely by
-   *  design; the *difference* of the two numbers is the a/v offset. */
+   *  timestamp — the video playhead). The audio delay (`AudioDownView.
+   *  delay`) drifts freely by design; the *difference* of the two
+   *  numbers is the a/v offset. */
   videoDelay: number;
-  /** Jitter buffer depth, ms (audio clock). */
-  jitter: number;
   /** Decoded frame resolution, px (0x0 until the first frame). */
   width: number;
   height: number;
+}
+
+/** What the manager reads per AUDIO downlink (the audio session,
+ *  audio.ts). */
+export interface AudioDownView {
+  status: DownlinkStatus;
+  /** Encoded audio bytes received (debug/e2e). */
+  audioBytes: number;
+  /** How far playback trails wall-clock time, ms — the **playout**
+   *  position (audio ring playhead; what you hear), not the arrival
+   *  lag: the old arrival-based number hid the backlog the playhead
+   *  holds (docs/dev/latency-optimization.md §9.1). Computed from the
+   *  hang root catalog's `clock` (see `playoutDelay`), not
+   *  `out.reference`: the wire timestamps are the *publisher's* page
+   *  clock, so `out.reference` anchors each viewer to its own load
+   *  time. Falls back to the arrival-based formula when the playhead
+   *  has not started. */
+  delay: number;
+  /** Jitter buffer depth, ms (audio clock). */
+  jitter: number;
 }
 
 /** State exposed for the e2e harness (debug hook; the `build:e2e` client
@@ -159,6 +195,10 @@ export interface MoqDownHook {
   syncMaxAge: number | null;
   mainStatus: string;
   scrStatus: string;
+  /** Status of the audio hang's broadcast (the split audio session,
+   *  audio.ts). Present only when the audio session is up; the merged
+   *  `status` above already folds it in. */
+  audStatus?: string;
   /** Cumulative loss/reorder diagnostics (docs/dev/loss-reordering.md
    *  §2 step 0), computed per 1 Hz hook tick:
    *  - `gaps` / `gapMs`: holes that appeared in the decoded-audio timeline
@@ -188,9 +228,14 @@ declare global {
     /** E2e recorder: per-downlink fill-complete flags (see attachRecorder). */
     __campfire_record_done?: Record<string, boolean>;
     __campfire_moq?: MoqDebugInfo;
+    /** E2e hook for the audio session (the separate audio connection,
+     *  audio.ts; docs/dev/latency-optimization.md §11). Same shape as
+     *  `__campfire_moq`: `cat.a` is the audio hang's catalog, `enc.aud`
+     *  the mic encoder's output. */
+    __campfire_moq_audio?: MoqDebugInfo;
     __campfire_moq_down?: Record<string, MoqDownHook>;
     /** E2e audio-quality recorder (build:e2e only): set true before the
-     *  call to record every wired downlink's decoded audio (moq.ts
+     *  call to record every wired downlink's decoded audio (audio.ts
      *  attachRecorder); `__campfire_record_ms` caps the sample budget and
      *  `__campfire_audio_ms` overrides the audio playback-delay target
      *  (the e2e environment's transport lag exceeds the production

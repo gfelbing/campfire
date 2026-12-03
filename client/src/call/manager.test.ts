@@ -5,14 +5,21 @@
 // prompt is open must not be entered afterwards either.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// manager.ts imports MoqCall from ./moq, and ./moq pulls the @moq
-// bundles, which do not resolve under vitest's node environment. The
-// tests stub the session layer (startSession is spied), so no real call
-// object is ever built.
+// manager.ts imports MoqCall from ./moq and AudioCall from ./audio, and
+// both pull the @moq bundles, which do not resolve under vitest's node
+// environment. The tests stub the session layer (startMedia is spied),
+// so no real call object is ever built.
 vi.mock("./moq", () => ({
   MoqCall: class {
     static start(): Promise<unknown> {
       throw new Error("MoqCall.start must not run in manager unit tests");
+    }
+  },
+}));
+vi.mock("./audio", () => ({
+  AudioCall: class {
+    static start(): Promise<unknown> {
+      throw new Error("AudioCall.start must not run in manager unit tests");
     }
   },
 }));
@@ -51,7 +58,7 @@ function dummyHooks(): CallUiHooks & { peers: PeerView[][] } {
  *  lint config forbids it). */
 type ManagerInternals = {
   acquireMedia: () => Promise<MediaStream | null>;
-  startSession: (ticket?: string) => void;
+  startMedia: (ticket?: string) => void;
 };
 
 describe("call_start re-syncs while the media prompt is open (B4)", () => {
@@ -83,7 +90,7 @@ describe("call_start re-syncs while the media prompt is open (B4)", () => {
     mediaGate = new Promise<MediaStream | null>((res) => (releaseMedia = res));
     // Both spies per test: `afterEach` restores all mocks.
     vi.spyOn(proto, "acquireMedia").mockImplementation(async () => mediaGate);
-    vi.spyOn(proto, "startSession").mockImplementation((ticket) => {
+    vi.spyOn(proto, "startMedia").mockImplementation((ticket) => {
       tickets.push(ticket);
     });
   });

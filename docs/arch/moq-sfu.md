@@ -3,8 +3,8 @@
 All call media — voice, camera, screen share — transits the server: every
 client publishes its stream once to the built-in SFU and subscribes to the
 other participants' tracks. There is no P2P, no WebRTC, no STUN/TURN: media
-rides the same one-port HTTP/3 path as everything else, on a second
-WebTransport connection per client. Call state (who is in which call) is
+rides the same one-port HTTP/3 path as everything else, on its own
+WebTransport connections per client. Call state (who is in which call) is
 computed by the world ([`protocol.md`](protocol.md)); the SFU is the relay
 underneath it.
 
@@ -16,42 +16,65 @@ Browser A              campfire binary (one process, one port)          Browser 
 /wt realtime        ┌─ world (rooms, calls, 50 ms tick)  ──────  realtime /wt
 NDJSON signaling    │      │  call state = SFU authorization     │ NDJSON signaling
                     │      ▼
-/moq ◄──────────►   │  SFU (crates/campfire-server/src/moq/)
-WebTransport (own   │  per-call origin: track registry + fan-out
-QUIC conn, 443/UDP) │  media tickets (minted by the world)
+/moq video + audio ◀────►  │  SFU (crates/campfire-server/src/moq/)
+WebTransport, own  │  per-call origin: track registry + fan-out
+QUIC conns (443/UDP)│  media tickets (minted by the world)
                     ▼
 getUserMedia →     h3 endpoint (the existing quinn endpoint, same socket)
-VideoEncoder VP8 + Opus AudioEncoder → announce a/v/s
-subscribe a/v/s of every peer ◄──────────────────────────────────────┘
+VideoEncoder VP8 + Opus AudioEncoder → announce v/s (video conn) + a (audio conn),
+subscribe every peer's v/s + a ◀─────────────────────────────────┘
 ```
 
 - The realtime channel (`/wt`, NDJSON + movement datagrams) is untouched:
   world state, chat, and the call *signaling* that decides who is in which
   call.
-- The MoQ session is a **separate WebTransport connection** to the same 443,
-  on path `/moq` (admitted by ticket). Per-connection
-  `max_webtransport_sessions(1)` holds, so each client runs two connections
-  total.
+- The MoQ sessions are **separate WebTransport connections** to the same
+  443, on path `/moq/{ticket}` (admitted by ticket; one MoQ session per
+  connection). Each client in a call runs three connections total: the
+  realtime `/wt` channel, a **video** MoQ session, and an **audio** MoQ
+  session (the audio/video connection split below).
 - The SFU has no media logic of its own beyond fan-out. **Call state is the
   authorization policy**: you may subscribe to a track iff you and the
   publisher are in the same call.
 
 ## Media model
 
-- **Namespace:** `call/<room>/<user-id>.hang` — one broadcast per user,
-  stable for the duration of their call membership. The hang catalog (JSON)
-  carries codec and dimensions per track.
-- **Tracks per user:** `a` (mic, Opus), `v` (camera, VP8), `s` (screen share,
-  VP8 — published only while sharing). The keyframe interval is 1 s so a
+- **Two MoQ sessions per participant** (the audio/video connection split,
+  docs/dev/latency-optimization.md §11): a **video session** carrying the
+  camera and screen-share uplinks plus the video downlinks, and an **audio
+  session** carrying the mic uplink plus the audio downlinks. A browser
+  cannot prioritize streams inside one WebTransport session (no per-stream
+  priority, `sendOrder` is a no-op), and the server cannot re-prioritize
+  open QUIC streams — so the only hard priority available is a separate
+  QUIC connection with its own congestion window: the audio connection is
+  never crowded by the screen-share upload, which used to degrade audio
+  delay for everyone in the call while one participant shared.
+- **Namespace:** `call/<room>/<user-id>.hang` (camera, rendition `v`),
+  `call/<room>/<user-id>.screen.hang` (screen share, rendition `s`,
+  published only while sharing) and `call/<room>/<user-id>.a.hang` (mic,
+  rendition `a`) — one broadcast per purpose, each stable for the duration
+  of the call membership. The hang catalog (JSON) carries codec and
+  dimensions per track. The audio hang is *separate* (a new `.a.hang`, not
+  the `a` rendition moved out of the main hang) so the camera hang's
+  catalog stays static for a peer's whole call: starting/stopping a share
+  or swapping a device never re-announces the audio hang.
+- **Tracks per user:** `v` (camera, VP8) on the main hang, `s` (screen
+  share, VP8 — published only while sharing) on the screen hang, `a` (mic,
+  Opus) on the audio hang. The video keyframe interval is 2 s so a
   late-joining downlink fast-starts at the next keyframe.
-- **Subscription is roster-driven.** On `call_start` / member-join the client
-  subscribes to `a`+`v` (and `s` where present) of every other member; on
-  `call_leave` the subscriptions drop.
-- **Mute / camera off** flip `track.enabled` on the local stream; the camera
-  additionally gates the uplink's `v` rendition with a live signal, so an
-  off camera is *omitted from the catalog*: subscribers stop receiving
-  frames instead of decoding black ones. Presence (badges, 🔇/📷 state)
-  still flows over the `call_mute` messages.
+- **Subscription is roster-driven.** On `call_start` / member-join the
+  video session subscribes to `v` (and `s` where present) of every other
+  member; the audio session subscribes to `a`. On `call_leave` the
+  subscriptions drop.
+- **Mute / camera off.** Camera off drops the `v` rendition from the
+  camera hang's catalog (the `videoEnabled` gate, moq.ts), so receivers'
+  `v` subscriptions abort and video delivery stops promptly; camera on
+  re-announces it. The screen rendition rides its own hang, so this churn
+  is confined to the camera hang and never touches the screen share.
+  Mute flips the raw mic track's `track.enabled` (the processed track
+  ignores `enabled`) and the uplink encodes silence end to end, with the
+  `a` rendition staying in the audio hang's catalog. Presence (badges,
+  🔇/📷 state) still flows over the `call_mute` messages.
 - **No backlog replay.** The negotiated wire is moq-lite 02, whose SUBSCRIBE
   carries no max-age field: a new subscriber's cursor starts at the live
   edge and follows live from there. Catch-up of older groups is not a
@@ -66,8 +89,9 @@ subscribe a/v/s of every peer ◄───────────────�
 - **`session.rs`** — one MoQ session per WebTransport session on `/moq`.
   Admission is two CONNECT-time checks, both before `upgrade.accept()`,
   failing with HTTP 403 (no WebTransport session is opened): (1) the
-  `?ticket=…` query names a live ticket; (2) `world.call_active(room,
-  call_id, user)` — the call still exists with the ticket's user in it. A
+  `/moq/{ticket}` path segment names a live, un-presented ticket;
+  (2) `world.call_active(room, call_id, user)` — the call still exists
+  with the ticket's user in it. A
   ticket can outlive its call for up to its TTL; check 2 is what kills it
   early.
 - **`fanout.rs`** — per-call origins (`Fanout: HashMap<call_id, Producer>`),
@@ -81,12 +105,17 @@ subscribe a/v/s of every peer ◄───────────────�
 - **Origin cache pool**: 10 s expiry, 16 MB byte cap — the pool is what
   makes fast-start and late join cheap (a subscriber arriving mid-stream is
   served recent groups from the cache); the cap bounds a bursty publisher.
-- **`tickets.rs`** — media tickets: 32 random bytes (hex, 64 chars), 60 s
-  TTL, lazy-swept on mint, mapping to `(user, room, call_id)`. Minted by the
-  world on `call_start` and on the reconnect `hello` (a fresh ticket each
-  time); bystanders get the roster with `ticket: None`. A ticket only ever
-  travels over the owner's own TLS session. Not single-use — the TTL is the
-  lifetime.
+- **`tickets.rs`** — media tickets: 32 random bytes (hex, 64 chars), 30 s
+  TTL, **single-use** (admission consumes the entry, so a leaked ticket
+  cannot be replayed), mapping to `(user, room, call_id)`. Minted by the
+  world on `call_start`, on the reconnect `hello` (a fresh ticket each
+  time) and on a `ticket` request (a session asks when it dies mid-call —
+  its original ticket is consumed and a stable roster sends no new
+  `call_start`); bystanders get the roster with `ticket: None`. A ticket
+  only ever travels over the owner's own TLS session. Because tickets are
+  single-use, a participant who runs two MoQ sessions (video + audio, the
+  split above) spends one ticket per session: the video session rides the
+  `call_start` ticket, the audio session requests its own.
 - **Known limitation** (documented in `session.rs`): a session may announce
   any namespace on its call's origin — moq-net exposes no announce hook on
   the server handshake, so a participant cannot be pinned to their own
@@ -115,13 +144,21 @@ subscribe a/v/s of every peer ◄───────────────�
   `third_party/moq-net` (see its `PATCH.md`); `h3-quinn` likewise. Wired via
   `[patch.crates-io]` in the workspace `Cargo.toml`.
 
-## Client design (`client/src/call/moq.ts`)
+## Client design (`client/src/call/moq.ts` + `audio.ts`)
 
-- **One session, both directions.** `MoqCall` opens a single `@moq/net`
-  connection on `/moq?ticket=…` with `publish: origin.consume()` and
-  `consume: origin` on a local `Origin.Producer`, plus `discovery: true`:
-  the session serves our uplink and feeds the peers' announced hangs into
-  the same table the downlinks read.
+- **Two sessions per participant, both directions each.** `MoqCall` (the
+  video session) and `AudioCall` (the audio session, `audio.ts`) each open
+  one `@moq/net` connection on `/moq/{ticket}` with `publish:
+  origin.consume()` and `consume: origin` on a local `Origin.Producer`,
+  plus `discovery: true`: each session serves its own uplink and feeds the
+  peers' announced hangs into the same table its downlinks read. The video
+  session carries the camera + screen uplinks and the video downlinks; the
+  audio session carries the mic uplink and the audio downlinks. The split
+  is the latency fix (media model above): a screen share can no longer
+  crowd the audio on a shared congestion window. Each session has its own
+  single-use ticket — the video session rides the `call_start` ticket, the
+  audio session requests its own (`requestTicket` → `onTicket`); a ticket
+  that arrives while both sessions are up is stale and expires unused.
 - **Browser wire path:** h3 only accepts a `:protocol` of `webtransport` or
   `connect-udp`; a browser WebTransport session always negotiates `""`, so
   `@moq/net` takes its browser-compat path — the legacy in-band bidi SETUP
@@ -130,15 +167,17 @@ subscribe a/v/s of every peer ◄───────────────�
   `webtransport: { protocols: undefined }`: any protocols list makes
   Chromium send a `:protocol` the h3 stack cannot parse, and the extended
   CONNECT is then dropped silently (`wt.ready` hangs).
-- **Uplink** (one per call entry): `@moq/publish` over `getUserMedia` /
-  `getDisplayMedia`; renditions `v` (camera), `a` (mic), and a dynamic `s`
-  (screen) registered when the share starts and unregistered with
-  `Encoder.close()` when it stops (the browser's own "stop sharing" button
-  ends the track; the client listens for `ended`). Captures feed the
-  manager's `localStream` tracks, so mute/camera `track.enabled` toggles
-  carry over unchanged. A one-shot connection per call entry — no reconnect
-  loop; the app's own reconnect (re-`hello`) mints a fresh ticket and the
-  manager restarts the uplink in `rejoinCall`.
+- **Uplinks** (one per call entry per session): `@moq/publish` over
+  `getUserMedia` / `getDisplayMedia`. The video session publishes the
+  camera rendition `v` (and a dynamic `s` on its own `*.screen.hang`
+  broadcast, registered when the share starts and unregistered with
+  `Encoder.close()` when it stops — the browser's own "stop sharing" button
+  ends the track; the client listens for `ended`). The audio session
+  publishes the mic rendition `a` on its own `.a.hang`. Captures feed the
+  manager's `localStream` tracks, so mute `track.enabled` and the camera
+  `videoEnabled` gate carry over. A one-shot connection per call entry per session —
+  no reconnect loop; the app's own reconnect (re-`hello`) mints a fresh
+  ticket and the manager restarts both sessions in `rejoinCall`.
 - **Demand gate:** `@moq/publish` renditions expose their live track only
   while a subscriber is attached, and the encoders encode only then: a
   participant nobody is watching announces the broadcast but ships no
@@ -159,17 +198,20 @@ subscribe a/v/s of every peer ◄───────────────�
   clear their outputs when a source is *removed*, not swapped
   (`third_party/moq-publish/patch.mjs`), otherwise even a no-op switch
   drops the rendition for a frame.
-- **Downlinks are composed, not `Player`'d.** One pipeline per participant:
-  `Watch.Broadcast {announced: true}` → `Watch.Sync {delay: "auto"}` →
-  `Watch.Video.Source/Decoder/Renderer` for the camera canvas and the screen
-  canvas (both created detached; the theater moves the element into its tile
-  in place — rebuilding it would restart the decode), and
-  `Watch.Audio.Source/Decoder` into our own WebAudio graph:
-  `root → gain → destination` plus `root → MediaStreamDestination`, the
-  stream feeding the tile's level meter. The gain is the silent zone (the
-  meter keeps showing, output is muted); the meter tap is pre-gain on
-  purpose.
-- **Two `@moq/watch` traps** (gating logic in `moq.ts`): (1) the sources'
+- **Downlinks are composed, not `Player`'d.** One pipeline per participant
+  per session. Video (`downlink.ts`): `Watch.Broadcast {announced: true}` →
+  `Watch.Sync` → `Watch.Video.Source/Decoder/Renderer` for the camera
+  canvas and the screen canvas (both created detached; the theater moves
+  the element into its tile in place — rebuilding it would restart the
+  decode). Audio (`audio.ts`): `Watch.Broadcast {announced: true}` on the
+  peer's `.a.hang` → `Watch.Sync` → `Watch.Audio.Source/Decoder` into our
+  own WebAudio graph: `root → gain → destination` plus `root →
+  AnalyserNode`, the analyser feeding the tile's level meter (10 Hz). The
+  gain is the silent zone (the meter keeps showing, output is muted); the
+  meter tap is pre-gain on purpose. Each session keeps its own watchdog
+  (delivery-frozen pulse / decode-frozen rebuild) and the audio session
+  owns the adaptive audio delay.
+- **Two `@moq/watch` traps** (gating logic in `downlink.ts` / `audio.ts`): (1) the sources'
   `supported` input omitted means *no support probing at all* — decoders sit
   at zero frames with no error; pass the WebCodecs probe. (2) When the
   target rendition name is not in the catalog, a source silently falls back
@@ -202,8 +244,9 @@ subscribe a/v/s of every peer ◄───────────────�
   subscribe within a call, outsider without/with bogus ticket rejected,
   stale ticket after call end rejected.
 - **Browser E2E:** `tools/e2e/moq.js` — uplinks, downlinks both ways
-  (via the `window.__campfire_moq` / `__campfire_moq_down` hooks), the Rust
-  subscriber joining mid-stream, `/metrics`, screen share start/render/
+  (via the `window.__campfire_moq` / `__campfire_moq_audio` session hooks
+  and the merged `__campfire_moq_down` downlink hook), the Rust subscriber
+  joining mid-stream, `/metrics`, screen share start/render/
   stop, mute/camera presence *and* catalog-driven delivery (frame count
   plateaus while the peer's camera is off), the tab-refresh reload, and the
   walk-away teardown. Run with `just moq-e2e`.

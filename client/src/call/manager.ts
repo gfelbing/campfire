@@ -1,20 +1,32 @@
 //! Proximity-call state machine — "bubbles" (docs/arch/protocol.md).
 //!
-//! Media is one MoQ SFU session per call (docs/arch/moq-sfu.md): the client
-//! publishes its own `call/<room>/<user-id>.hang` (the uplink) and watches
-//! one downlink per other participant. There is no mesh and no signaling —
-//! the server's bubble engine computes the call, and every participant's
-//! media transits the SFU (Phase 4 removed the WebRTC signaling messages).
+//! Media is two MoQ SFU sessions per call (docs/arch/moq-sfu.md, and the
+//! audio/video connection split, docs/dev/latency-optimization.md §11):
+//! a VIDEO session publishing our own `call/<room>/<user-id>.hang` (the
+//! camera uplink, plus the screen hang while sharing) and one video
+//! downlink per other participant, and an AUDIO session publishing our
+//! `call/<room>/<user-id>.a.hang` (the mic) and one audio downlink per
+//! other participant. The split exists because a browser cannot
+//! prioritize streams inside a WebTransport session: each session owns
+//! its own QUIC connection and congestion window, so a screen share can
+//! never starve the audio. There is no mesh and no signaling — the
+//! server's bubble engine computes the call, and every participant's
+//! media transits the SFU (Phase 4 removed the WebRTC signaling
+//! messages). Each session has its own single-use ticket (one session
+//! per ticket): the video session rides the `call_start` ticket, the
+//! audio session requests its own (`requestTicket` → `onTicket`).
 //!
-//! Call *state* (`call_start` / `call_leave` / `call_end`) is room-wide: it
-//! powers the avatars' headphone badge, so a bystander hears it too.
+//! Call *state* (`call_start` / `call_leave` / `call_end`) is room-wide:
+//! it powers the avatars' headphone badge, so a bystander hears it too.
 //!
-//! Joining is automatic: the server pulls nearby avatars into a bubble and
-//! the client asks for the mic (`getUserMedia`) on the first auto-join —
-//! walking close is the user's intent. A user can opt out entirely with
-//! the bubble toggle (`sendBubble`).
+//! Joining is automatic: the server pulls nearby avatars into a bubble
+//! and the client asks for the mic (`getUserMedia`) on the first
+//! auto-join — walking close is the user's intent. A user can opt out
+//! entirely with the bubble toggle (`sendBubble`).
 import type { UserBrief } from "../net/types";
 import { MoqCall, type DownlinkStatus, type DownlinkView } from "./moq";
+import { AudioCall } from "./audio";
+import type { AudioDownView, MoqDownHook } from "./types";
 import { getLocalMedia, getScreenMedia, loadMediaPrefs, saveMediaPrefs, type MediaPrefs } from "./media";
 
 /** Participant count at which the call degrades to voice-only. The server
@@ -147,10 +159,24 @@ export class CallManager {
   private micMeter: AnalyserNode | null = null;
   private micMeterData: Uint8Array<ArrayBuffer> | null = null;
   private localLevelTimer: number | null = null;
-  /** The one MoQ session for the current call (uplink + downlinks). */
+  /** The video MoQ session for the current call (uplink + downlinks). */
   private moq: MoqCall | null = null;
-  /** Monotonic guard for in-flight session starts (a reset must not let a
-   *  late start attach). */
+  /** The audio MoQ session (the audio/video connection split, §11). */
+  private audio: AudioCall | null = null;
+  /** In-flight session starts (a ticket must not be spent on a session
+   *  that is already being started). */
+  private videoStarting = false;
+  private audioStarting = false;
+  /** A ticket request for the audio session is outstanding (one at a
+   *  time; a stale `onTicket` finds the session already up). */
+  private audioTicketPending = false;
+  /** Monotonic generation guard for in-flight session starts (a reset must
+   *  not let a late start attach). Bumped ONLY by `stopSession()`, which
+   *  invalidates every in-flight start at once. `startVideo`/`startAudio`
+   *  capture the current generation (`this.sessionSeq`) but never bump it —
+   *  bumping there would invalidate the sibling session's in-flight start
+   *  the moment it resolves (the video was orphaned the instant the audio
+   *  started). */
   private sessionSeq = 0;
   /** 1 s refresh of the tiles' latency labels while in the call (the
    *  downlink delay and the transport RTT move on their own, not with
@@ -168,12 +194,12 @@ export class CallManager {
   ) {
     this.room = room;
     // Graceful close (README): on a hard page close (tab closed / navigated
-    // away, not a bfcache hide) stop the MoQ media session so its QUIC
-    // connection ends with a clean close. The `/moq` connection is a second
-    // socket the OS drops without a QUIC close on tab close, so without this
-    // the server only notices the session ended via its idle timeout. The
-    // room-level `leave` is sent by `Connection`'s own pagehide hook; this
-    // covers the media connection.
+    // away, not a bfcache hide) stop the MoQ media sessions so their QUIC
+    // connections end with a clean close. The `/moq` connections are
+    // sockets the OS drops without a QUIC close on tab close, so without
+    // this the server only notices the sessions ended via their idle
+    // timeout. The room-level `leave` is sent by `Connection`'s own
+    // pagehide hook; this covers the media connections.
     window.addEventListener("pagehide", (e) => {
       if (!(e as PageTransitionEvent).persisted) this.stopMediaSession();
     });
@@ -189,9 +215,9 @@ export class CallManager {
     return this.phase.p === "in-call";
   }
 
-  /** Stop the MoQ media session (idempotent). Exposed for the pagehide
+  /** Stop the MoQ media sessions (idempotent). Exposed for the pagehide
    *  graceful-close hook: a clean session close beats waiting out the
-   *  server's idle timeout on a dropped second QUIC socket. */
+   *  server's idle timeout on dropped QUIC sockets. */
   stopMediaSession(): void {
     this.stopSession();
   }
@@ -251,9 +277,12 @@ export class CallManager {
   toggleCamera(): void {
     this.videoOn = !this.videoOn;
     this.autoVoicedOff = false;
+    // Camera off: the `videoEnabled` gate omits the `v` rendition from
+    // the catalog (moq.ts), so receivers' `v` subscriptions abort and
+    // video delivery stops promptly. The screen rendition rides its own
+    // hang and is untouched. The track's `enabled` is also synced for
+    // the local PiP preview.
     for (const t of this.localStream?.getVideoTracks() ?? []) t.enabled = this.videoOn;
-    // Omit the uplink's video rendition so subscribers stop receiving
-    // black frames rather than a stream of them.
     this.moq?.setVideoEnabled(this.videoOn);
     if (this.phase.p === "in-call") this.send.sendCallMute(this.audioOn, this.videoOn);
     this.hooks.onLocalMute(this.audioOn, this.videoOn);
@@ -325,14 +354,15 @@ export class CallManager {
       this.roster = participants;
       this.syncDownlinks();
       this.maybeAutoVoiceOnly();
-      // The roster re-broadcast carries a fresh media ticket. If our MoQ
-      // session is not up — it was never started (a ticketless catch-up
-      // `call_start` entered the call), or it died (the uplink aborted, a
-      // dropped QUIC connection that outlived the 30 s reconnect grace,
-      // the reload race) — (re)start it with the fresh ticket. A live
-      // session is kept: restarting it would tear down every peer's
-      // downlink to us for nothing.
-      if (ticket && !this.moq) this.startSession(ticket);
+      // The roster re-broadcast carries a fresh media ticket. If our
+      // sessions are not up — they were never started (a ticketless
+      // catch-up `call_start` entered the call), or they died (the
+      // uplink aborted, a dropped QUIC connection that outlived the 30 s
+      // reconnect grace, the reload race) — (re)start them with the
+      // fresh ticket (the audio session tops itself up with its own
+      // request). A live session is kept: restarting it would tear down
+      // every peer's downlink to us for nothing.
+      this.startMediaFromResync(ticket);
       this.pushPeers();
       return;
     }
@@ -404,8 +434,9 @@ export class CallManager {
 
   /** Reconnect-with-token (docs/arch/protocol.md): the `hello` after a dropped
    *  connection (or a tab refresh) says the room's call survived and we
-   *  are still in it. The MoQ session died with the old connection, so it
-   *  is torn down and re-established with the fresh ticket. A refresh
+   *  are still in it. The media sessions died with the old connection, so
+   *  they are torn down and re-established with the fresh ticket (video
+   *  rides it; audio requests its own). A refresh
    *  loses `localStream`, so the media is re-acquired (the mic permission
    *  was granted on the original join, so no new prompt). */
   async rejoinCall(participants: UserBrief[], ticket?: string): Promise<void> {
@@ -426,7 +457,6 @@ export class CallManager {
         return;
       }
     }
-    this.stopSession();
     this.roster = participants;
     const others = participants.filter((u) => u.id !== this.selfId);
     this.setPhase({ p: "in-call", participants: others });
@@ -435,7 +465,7 @@ export class CallManager {
     this.send.sendCallMute(this.audioOn, this.videoOn);
     this.pushPeers();
     this.hooks.onLog("rejoined the call");
-    this.startSession(ticket);
+    this.startMedia(ticket);
   }
 
   /** Presence only (call-scoped; the server does not echo it to us). */
@@ -470,7 +500,7 @@ export class CallManager {
     if (id === this.selfId) return;
     const changed = on ? this.silent.add(id) : this.silent.delete(id);
     if (!changed) return;
-    this.moq?.setMuted(id, on);
+    this.audio?.setMuted(id, on);
     this.pushPeers();
   }
 
@@ -550,6 +580,7 @@ export class CallManager {
     this.validateDevicePrefs();
     if (this.micRaw) this.micRaw.enabled = this.audioOn;
     for (const t of this.localStream.getVideoTracks()) t.enabled = this.videoOn;
+    this.moq?.setVideoEnabled(this.videoOn);
     this.hooks.onLocalStream(this.localStream);
     return this.localStream;
   }
@@ -629,8 +660,9 @@ export class CallManager {
     // capture's reader still holds the old track until the swap lands
     // (a live source-signal set re-runs only the capture's pipeline —
     // the broadcast's rendition and its net track keep their identity,
-    // so receivers' subscriptions never abort).
-    this.moq?.swapAudio(track);
+    // so receivers' subscriptions never abort). The mic rides the AUDIO
+    // session (the split, §11).
+    this.audio?.swapAudio(track);
     const [old] = this.localStream?.getAudioTracks() ?? [];
     for (const t of this.localStream?.getAudioTracks() ?? []) t.stop();
     this.localStream?.removeTrack(old);
@@ -666,13 +698,14 @@ export class CallManager {
     saveMediaPrefs(this.mediaPrefs);
     // Publish BEFORE stopping the old device (see selectMic): the new
     // camera feeds the same uplink rendition — no catalog change, no
-    // re-announce, receivers' v/a subscriptions never abort.
-    this.moq?.swapVideo(track, this.videoOn);
+    // re-announce, receivers' v subscriptions never abort.
+    this.moq?.swapVideo(track);
     const [old] = this.localStream?.getVideoTracks() ?? [];
     for (const t of this.localStream?.getVideoTracks() ?? []) t.stop();
     this.localStream?.removeTrack(old);
     this.localStream?.addTrack(track);
     track.enabled = this.videoOn;
+    this.moq?.setVideoEnabled(this.videoOn);
     this.hooks.onLocalStream(this.localStream!);
     this.hooks.onLog(`camera switched: ${track.label || deviceId}`);
   }
@@ -753,7 +786,7 @@ export class CallManager {
   }
 
   /** We are in the bubble with `participants` (including us): enter the
-   *  call and open the MoQ session. */
+   *  call and open the media sessions. */
   private enterCall(participants: UserBrief[], ticket?: string): void {
     this.roster = participants;
     const others = participants.filter((u) => u.id !== this.selfId);
@@ -763,16 +796,40 @@ export class CallManager {
     this.send.sendCallMute(this.audioOn, this.videoOn);
     this.pushPeers();
     this.hooks.onCallSound("enter");
-    this.startSession(ticket);
+    this.startMedia(ticket);
   }
 
-  /** (Re)start the MoQ session with the call's fresh ticket. No ticket
-   *  (server predates the MoQ SFU) means the session is off. */
-  private startSession(ticket?: string): void {
+  /** (Re)start the media sessions with the call's fresh ticket. No
+   *  ticket (server predates the MoQ SFU) means media is off. The video
+   *  session rides the ticket; the audio session requests its own
+   *  (tickets are single-use, one session per ticket — the split, §11).
+   *  Called on entry and on rejoin; re-syncs route their ticket through
+   *  `startMediaFromResync` instead. */
+  private startMedia(ticket?: string): void {
     this.stopSession();
+    if (!ticket || !this.localStream) return;
+    this.startVideo(ticket);
+    this.ensureAudio();
+  }
+
+  /** A re-sync `call_start` / `rejoin` carries a fresh ticket while a
+   *  session may be live: start the video session with it only when the
+   *  video session is down (restarting a live one would tear down every
+   *  peer's downlink to us for nothing), and top up the audio session
+   *  while we are at it. */
+  private startMediaFromResync(ticket?: string): void {
     if (!ticket) return;
+    if (!this.moq && !this.videoStarting) this.startVideo(ticket);
+    this.ensureAudio();
+  }
+
+  /** Start the VIDEO session with `ticket` (moq.ts). */
+  private startVideo(ticket: string): void {
     if (!this.localStream) return;
-    const seq = ++this.sessionSeq;
+    // Capture the current generation but never bump it: the sibling audio
+    // session starts in the same generation (see `sessionSeq`).
+    const seq = this.sessionSeq;
+    this.videoStarting = true;
     // The ticket is single-use and rides the path, never a query string
     // (docs/arch/moq-sfu.md).
     const url = `${location.origin}/moq/${ticket}`;
@@ -786,78 +843,167 @@ export class CallManager {
       // (P1.3, budget.ts) — the call will not retune it live.
       participants: this.roster.length,
       onLog: (t) => this.hooks.onLog(t),
-      onLevel: (id, level) => this.hooks.onPeerLevel(id, level),
       onDownlinkChange: () => this.pushPeers(),
       // The session died unexpectedly (network drop, server close): while
       // we are still in the call, ask the server for a fresh ticket and
       // restart. A clean stop() (leaving the call) notifies nothing.
-      onEnded: () => this.onSessionEnded(seq),
+      onEnded: () => this.onVideoEnded(seq),
     })
       .then((c) => {
+        this.videoStarting = false;
         // A reset raced the async start: drop the orphaned session.
-        if (seq !== this.sessionSeq) c.stop();
-        else {
-          this.moq = c;
-          // Camera off / auto voice-only while the session was in flight:
-          // apply the gate now. A screen share started in flight rides the
-          // fresh session.
-          c.setVideoEnabled(this.videoOn);
-          if (this.screenStream) c.startScreen(this.screenStream);
+        if (seq !== this.sessionSeq) {
+          c.stop();
+          return;
         }
+        this.moq = c;
+        // Sync the camera gate to the current preference (the signal
+        // defaults to `true`; the camera may have been off pre-call).
+        c.setVideoEnabled(this.videoOn);
+        // A screen share started in flight rides the fresh session.
+        if (this.screenStream) c.startScreen(this.screenStream);
         this.syncDownlinks();
         this.pushPeers();
       })
       .catch((err) => {
+        this.videoStarting = false;
         this.hooks.onLog(String(err));
       });
   }
 
-  /** The MoQ session died while we are still in the call (network drop,
-   *  server close, the SFU aborting the session). The ticket it carried is
-   *  single-use and a stable roster sends no new `call_start`, so the only
-   *  way back is a fresh ticket (`docs/arch/moq-sfu.md` `ticket` request).
-   *  A short backoff keeps a rapidly dying session from spinning the
-   *  request; leaving the call cancels the retry via `sessionSeq`. */
-  private onSessionEnded(seq: number): void {
+  /** Start the AUDIO session with `ticket` (audio.ts — the dedicated
+   *  audio connection, docs/dev/latency-optimization.md §11). */
+  private startAudio(ticket: string): void {
+    if (!this.localStream) return;
+    // Capture the current generation but never bump it (see `sessionSeq`).
+    const seq = this.sessionSeq;
+    this.audioStarting = true;
+    const url = `${location.origin}/moq/${ticket}`;
+    const name = `call/${this.room}/${this.selfId}.a.hang`;
+    void AudioCall.start({
+      url,
+      name,
+      room: this.room,
+      stream: this.localStream,
+      onLog: (t) => this.hooks.onLog(t),
+      onLevel: (id, level) => this.hooks.onPeerLevel(id, level),
+      onDownlinkChange: () => this.pushPeers(),
+      onEnded: () => this.onAudioEnded(seq),
+    })
+      .then((c) => {
+        this.audioStarting = false;
+        if (seq !== this.sessionSeq) {
+          c.stop();
+          return;
+        }
+        this.audio = c;
+        this.syncDownlinks();
+        this.pushPeers();
+      })
+      .catch((err) => {
+        this.audioStarting = false;
+        this.hooks.onLog(String(err));
+      });
+  }
+
+  /** Make sure the audio session is up (or on its way): it needs its
+   *  own ticket (one session per ticket), requested through the same
+   *  flow the video session uses for recovery. One request at a time;
+   *  a stale `onTicket` finds the session already up and ignores it. */
+  private ensureAudio(): void {
+    if (this.phase.p !== "in-call") return;
+    if (this.audio || this.audioStarting || this.audioTicketPending) return;
+    if (!this.localStream) return;
+    this.audioTicketPending = true;
+    this.send.requestTicket();
+  }
+
+  /** The video session died while we are still in the call (network
+   *  drop, server close, the SFU aborting the session). The ticket it
+   *  carried is single-use and a stable roster sends no new
+   *  `call_start`, so the only way back is a fresh ticket
+   *  (`docs/arch/moq-sfu.md` `ticket` request). A short backoff keeps a
+   *  rapidly dying session from spinning the request; leaving the call
+   *  cancels the retry via `sessionSeq`. */
+  private onVideoEnded(seq: number): void {
     if (seq !== this.sessionSeq) return; // stale session, already replaced
     if (this.phase.p !== "in-call") return;
     if (!this.moq) return;
     this.moq = null;
-    const delay = 1000;
     window.setTimeout(() => {
       if (this.phase.p !== "in-call") return;
       this.send.requestTicket();
-    }, delay);
+    }, 1000);
   }
 
-  /** A fresh media ticket arrived (docs/arch/moq-sfu.md): restart the
-   *  media session with it. */
+  /** The audio session died (see `onVideoEnded`). */
+  private onAudioEnded(seq: number): void {
+    if (seq !== this.sessionSeq) return; // stale session, already replaced
+    if (this.phase.p !== "in-call") return;
+    if (!this.audio) return;
+    this.audio = null;
+    this.audioTicketPending = false;
+    window.setTimeout(() => {
+      if (this.phase.p !== "in-call") return;
+      this.send.requestTicket();
+    }, 1000);
+  }
+
+  /** A fresh media ticket arrived (docs/arch/moq-sfu.md): spend it on
+   *  whichever session is down. The video session goes first (the call
+   *  is defined by the camera hangs; the audio session is the priority
+   *  add-on), so a ticket requested while BOTH are down repairs the
+   *  video, and the audio gets its own from the next request. */
   onTicket(ticket: string): void {
     if (this.phase.p !== "in-call") return;
-    if (this.moq) return; // a live session is not ours to replace
-    this.startSession(ticket);
+    if (!this.moq && !this.videoStarting) {
+      this.startVideo(ticket);
+      return;
+    }
+    if (!this.audio && !this.audioStarting) {
+      this.audioTicketPending = false;
+      this.startAudio(ticket);
+      return;
+    }
+    // Both sessions up (or in flight): the ticket is stale — let it
+    // expire (30 s TTL).
   }
 
-  /** Stop the MoQ session (idempotent). */
+  /** Stop the media sessions (idempotent). */
   private stopSession(): void {
     this.sessionSeq++;
+    this.videoStarting = false;
+    this.audioStarting = false;
+    this.audioTicketPending = false;
     this.moq?.stop();
     this.moq = null;
+    this.audio?.stop();
+    this.audio = null;
   }
 
-  /** Ensure the session has exactly one downlink per other participant:
-   *  add the missing, drop the stale. */
+  /** Ensure both sessions have exactly one downlink per other
+   *  participant: add the missing, drop the stale. */
   private syncDownlinks(): void {
-    const moq = this.moq;
-    if (!moq) return;
     const wanted = new Set(
       this.roster.filter((u) => u.id !== this.selfId).map((u) => u.id),
     );
-    for (const id of [...moq.participantIds()]) {
-      if (!wanted.has(id)) moq.removeParticipant(id);
+    const moq = this.moq;
+    if (moq) {
+      for (const id of [...moq.participantIds()]) {
+        if (!wanted.has(id)) moq.removeParticipant(id);
+      }
+      for (const id of wanted) {
+        if (!moq.hasParticipant(id)) moq.addParticipant(id);
+      }
     }
-    for (const id of wanted) {
-      if (!moq.hasParticipant(id)) moq.addParticipant(id);
+    const audio = this.audio;
+    if (audio) {
+      for (const id of [...audio.ids()]) {
+        if (!wanted.has(id)) audio.remove(id);
+      }
+      for (const id of wanted) {
+        if (!audio.has(id)) audio.add(id);
+      }
     }
   }
 
@@ -869,7 +1015,6 @@ export class CallManager {
       this.videoOn = false;
       this.autoVoicedOff = true;
       for (const t of this.localStream.getVideoTracks()) t.enabled = false;
-      this.moq?.setVideoEnabled(false);
       this.send.sendCallMute(this.audioOn, this.videoOn);
       this.hooks.onLocalMute(this.audioOn, this.videoOn);
       this.hooks.onLog(
@@ -884,16 +1029,25 @@ export class CallManager {
       .filter((u) => u.id !== this.selfId)
       .map((u) => {
         const dl: DownlinkView | null = this.moq?.view(u.id) ?? null;
+        const adl: AudioDownView | null = this.audio?.view(u.id) ?? null;
         const pres = this.presence.get(u.id) ?? { audio: true, video: true, screen: false };
+        // Tile state from either session: a peer with only one of the two
+        // connections up (its audio or video hang) is still live.
+        const state: DownlinkState =
+          dl?.status === "live" || adl?.status === "live"
+            ? "live"
+            : dl?.status === "subscribing" || adl?.status === "subscribing"
+              ? "subscribing"
+              : "offline";
         return {
           id: u.id,
           name: u.name,
           camera: dl?.canvas ?? null,
           screen: pres.screen ? (dl?.screenCanvas ?? null) : null,
-          state: dl?.status ?? "subscribing",
-          delay: dl?.delay ?? 0,
+          state,
+          delay: adl?.delay ?? 0,
           delayVideo: dl?.videoDelay ?? 0,
-          jitter: dl?.jitter ?? 0,
+          jitter: adl?.jitter ?? 0,
           width: dl?.width ?? 0,
           height: dl?.height ?? 0,
           audioOn: pres.audio,
@@ -903,6 +1057,35 @@ export class CallManager {
         };
       });
     this.hooks.onPeers(views);
+  }
+
+  /** Merge both sessions' per-participant e2e downlink snapshots into
+   *  `window.__campfire_moq_down` (the `build:e2e` client only, C14).
+   *  The manager is the SINGLE writer of the hook: the video and audio
+   *  snapshots are partials (each session fills only its own fields),
+   *  and the merged `status` is computed here (live wins) so the two
+   *  sessions can never race the shared field. Run on the 1 s roster
+   *  tick (the delay/jitter numbers move on their own). */
+  private refreshMoqDownHook(): void {
+    if (!__CAMPFIRE_DEBUG__) return;
+    const hook: Record<string, MoqDownHook> = {};
+    const ids = new Set<string>([
+      ...(this.moq?.participantIds() ?? []),
+      ...(this.audio?.ids() ?? []),
+    ]);
+    for (const id of ids) {
+      const v = this.moq?.snapshot(id) ?? null;
+      const a = this.audio?.snapshot(id) ?? null;
+      if (!v && !a) continue;
+      const status: DownlinkStatus =
+        v?.status === "live" || a?.status === "live"
+          ? "live"
+          : v?.status === "subscribing" || a?.status === "subscribing"
+            ? "subscribing"
+            : "offline";
+      hook[id] = { ...v, ...a, status } as MoqDownHook;
+    }
+    window.__campfire_moq_down = hook;
   }
 
   private setPhase(phase: CallPhase): void {
@@ -927,6 +1110,7 @@ export class CallManager {
             rttPending = false;
             this.rtt = v;
             this.pushPeers();
+            this.refreshMoqDownHook();
           });
       }, 1000);
     } else if (phase.p !== "in-call" && this.statsTimer !== null) {

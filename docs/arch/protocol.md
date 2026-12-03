@@ -37,7 +37,13 @@ JSON lines (join/leave, chat, typing, call state, keepalive, errors);
   `zone` marks a zone call (a room can carry several concurrent calls — one
   per occupied jitsi zone plus the proximity bubble).
 - `ticket` rides `call_start` per participant ([`moq-sfu.md`](moq-sfu.md)) and
-  admits the media session at `/moq`.
+  admits the media session at `/moq`. A mid-call `ticket` request
+  (`{"t":"ticket"}`) gets a fresh one back (`{"t":"ticket","ticket":"…"}`,
+  requester only) — the client asks when its MoQ session dies: tickets are
+  single-use and a stable roster sends no new `call_start`, so without it
+  the media stays dead until the roster changes. A participant runs one
+  ticket per MoQ session (the video and audio sessions,
+  [`moq-sfu.md`](moq-sfu.md)).
 - Chat is **live-only**: a message reaches the recipients present at that
   moment (room scope: everyone in the room; `call` scope: the sender's call
   participants only) and is not stored. A session never sees messages from

@@ -1,16 +1,20 @@
-//! MoQ call session (docs/arch/moq-sfu.md): one session per call,
-//! both directions.
+//! MoQ call session — the VIDEO session (docs/arch/moq-sfu.md):
+//! one session per call, both directions.
 //!
 //! One `@moq/net` connection on `/moq/{ticket}` carries the uplink (our
-//! `call/<room>/<user-id>.hang` broadcast: renditions `v` = camera, `a` =
-//! mic, `s` = screen while sharing) and every downlink. This file owns the
-//! session and the uplink (capture/encode, the bandwidth allocator, the
-//! ~1 Hz stats poll); the downlinks (one `@moq/watch` pipeline per
-//! participant: Broadcast → Video Source/Decoder/Renderer → canvas, and
-//! Audio Source/Decoder → a WebAudio graph into the speakers, tapped into
-//! a MediaStream for the level meter) plus their watchdogs live in
-//! `downlink.ts` (a `DownlinkManager` per call); shared types in
-//! `types.ts`.
+//! `call/<room>/<user-id>.hang` broadcast: rendition `v` = camera, plus
+//! the screen share on its own `*.screen.hang`) and every video
+//! downlink. The AUDIO direction rides its own session (audio.ts,
+//! `AudioCall` — the audio/video connection split,
+//! docs/dev/latency-optimization.md §11): a separate QUIC connection
+//! whose congestion window is never shared with the screen-share
+//! upload, because browsers cannot prioritize streams inside one
+//! WebTransport session. This file owns the session and the uplink
+//! (capture/encode, the bandwidth allocator, the ~1 Hz stats poll);
+//! the video downlinks (one `@moq/watch` pipeline per participant:
+//! Broadcast → Video Source/Decoder/Renderer → canvas) plus their
+//! watchdog live in `downlink.ts` (a `DownlinkManager` per call); shared
+//! types in `types.ts`.
 //!
 //! Every participant's session is wired into the call's SFU origin
 //! (server side, `crates/campfire-server/src/moq/fanout.rs`), so a
@@ -29,11 +33,12 @@ import * as Net from "@moq/net";
 import * as Publish from "@moq/publish";
 import { Signal } from "@moq/signals";
 import { DownlinkManager } from "./downlink";
+import { setSessionHook } from "./hook";
 import { videoBudget, type VideoBudget } from "./budget";
 
 import type {
   MoqCallOpts,
-  MoqDebugInfo,
+  MoqDownHook,
   MoqSession,
   DownlinkView,
 } from "./types";
@@ -46,21 +51,6 @@ export type {
   DownlinkStatus,
   DownlinkView,
 } from "./types";
-
-/** Write a patch into the e2e debug hook. No-op in the production bundle
- *  (C14): the hook only exists in the `build:e2e` client. */
-function setHook(patch: Partial<MoqDebugInfo>): void {
-  if (!__CAMPFIRE_DEBUG__) return;
-  window.__campfire_moq = {
-    url: "",
-    name: "",
-    version: null,
-    state: "stopped",
-    error: null,
-    ...window.__campfire_moq,
-    ...patch,
-  };
-}
 
 /** The video encoder's pixel budget: 320x240 by design (one tile-sized
  *  rendition for everyone, loss-reordering §5), overridable by the e2e
@@ -202,16 +192,13 @@ export class MoqCall {
   /** Cancels the synthetic-frame pump (`testSwapFrames`), set while it is
    *  the active camera source. */
   private framePumpCancel: (() => void) | null = null;
-  /** Uplink camera rendition gate (camera off → omitted from the catalog). */
+  /** Uplink camera rendition gate (camera off → omitted from the catalog).
+   *  The screen has its own hang, so toggling this only churns the
+   *  camera hang's catalog — it never touches the screen rendition, so
+   *  the screen-share re-announce regression stays fixed. */
   private videoEnabled: Signal<boolean> | null = null;
-  private audioCapture: Publish.Audio.Capture | null = null;
-  private audioEncoder: Publish.Audio.Encoder | null = null;
-  /** Live-switchable mic source (see `videoSource`): swapping the device
-   *  must not re-create the audio net track — every receiver's audio
-   *  subscription would abort with it. The capture pins its output format
-   *  (see `buildAudio`) so a real mic swap cannot move the audio catalog
-   *  either. */
-  private audioSource: Signal<Publish.Audio.StreamTrack> | null = null;
+  /** Uplink screen capture/encoder (its own hang, one `s` rendition);
+   *  null when not sharing. */
   private screenCapture: Publish.Video.Capture | null = null;
   private screenEncoder: Publish.Video.Encoder | null = null;
   /** Uplink bandwidth estimate (bps, issues.md "videostreams should scale
@@ -246,7 +233,7 @@ export class MoqCall {
    *  be established or the stream has no usable track. */
   static async start(opts: MoqCallOpts): Promise<MoqCall> {
     const call = new MoqCall(opts.onEnded);
-    setHook({ url: opts.url, name: opts.name, version: null, state: "starting", error: null });
+    setSessionHook("video", { url: opts.url, name: opts.name, version: null, state: "starting", error: null });
     try {
       const origin = new Net.Origin.Producer();
       const table = origin.consume();
@@ -282,7 +269,6 @@ export class MoqCall {
         origin,
         opts.room,
         opts.onDownlinkChange,
-        opts.onLevel,
       );
       // Uplink scaling (issues.md "videostreams should scale to
       // throughput"): one allocator per session. The camera and screen
@@ -303,18 +289,18 @@ export class MoqCall {
 
       call.rosterSize = opts.participants ?? 1;
       const video = opts.stream.getVideoTracks()[0];
-      const audio = opts.stream.getAudioTracks()[0];
       if (video) {
         call.buildVideo(video);
       }
-      if (audio) {
-        call.buildAudio(audio);
-      }
-      if (!call.videoEncoder && !call.audioEncoder) {
-        throw new Error("no video or audio track to publish");
+      if (!call.videoEncoder) {
+        throw new Error("no video track to publish");
       }
 
-      setHook({ version: session.version, state: "live", error: null });
+      setSessionHook("video", {
+        version: session.version,
+        state: "live",
+        error: null,
+      });
       opts.onLog(`moq call live (${session.version} → ${opts.name})`);
       // Surface an unexpected session death (network drop, server close);
       // a clean stop() is expected and says nothing.
@@ -331,7 +317,7 @@ export class MoqCall {
     } catch (err) {
       call.stop();
       const msg = String(err);
-      setHook({ state: "failed", error: msg });
+      setSessionHook("video", { state: "failed", error: msg });
       throw new Error(`moq call failed: ${msg}`, { cause: err });
     }
   }
@@ -374,12 +360,17 @@ export class MoqCall {
       source,
     });
     this.videoCapture = capture;
-    const enabled = new Signal(true);
-    this.videoEnabled = enabled;
+    // Camera-off gate: `videoEnabled` false omits the `v` rendition from
+    // the catalog, so a camera-off peer stops delivering video promptly
+    // (the receiver's `v` subscription aborts) and re-enabling re-announces
+    // the rendition. The manager drives this from the camera toggle; the
+    // track's `enabled` is also synced for the local PiP preview.
+    const videoEnabled = new Signal(true);
+    this.videoEnabled = videoEnabled;
     this.videoEncoder = new Publish.Video.Encoder("v", {
       broadcast: this.broadcast,
       capture,
-      enabled,
+      enabled: videoEnabled,
       // The allocator divides the uplink estimate between the video
       // renditions; the encoder caps its resolved bitrate at the
       // granted slice (advisory: the transport sheds whatever excess
@@ -414,63 +405,6 @@ export class MoqCall {
   // the simplification: ONE tile-sized rendition for everyone — that is
   // what bounds per-participant cost.
 
-  /** Build the mic capture + encoder for `track` (see `buildVideo`). */
-  private buildAudio(track: MediaStreamTrack): void {
-    if (!this.broadcast) return;
-    const source = new Signal(track as Publish.Audio.StreamTrack);
-    this.audioSource = source;
-    const capture = new Publish.Audio.Capture({
-      source,
-      enabled: true,
-      // Pin the capture format: a real mic swap creates a new
-      // AudioContext whose rate defaults to the new device's reported
-      // rate (e.g. 44.1 kHz), and the channel count defaults to the
-      // mic's. Either moving changes the audio catalog (sampleRate /
-      // numberOfChannels) → receivers rebuild their audio pipeline →
-      // SFU churn mid-call. 48 kHz mono is the call standard (the
-      // library resamples anyway; the worklet downmixes to the pinned
-      // channel count with explicit channelCountMode).
-      sampleRate: 48000,
-      channelCount: 1,
-    });
-    this.audioCapture = capture;
-    this.audioEncoder = new Publish.Audio.Encoder("a", {
-      broadcast: this.broadcast,
-      capture,
-      enabled: true,
-      // 60 ms of frames per group (3 × 20 ms). The stock default
-      // (groupDuration 0) closes a group after every frame, and the
-      // SFU opens one QUIC unidirectional stream per group — one
-      // stream open + FIN per frame. Batching cuts that 3x. Frames
-      // still stream out of the open group as they encode
-      // (`readFrame()` on the watch side), so batching adds no
-      // delivery wait; it only coarsens catch-up granularity (a
-      // mid-group join replays up to 60 ms).
-      // (docs/dev/latency-optimization.md §7 finding 2)
-      groupDuration: Net.Time.Milli(60),
-      // In-band FEC: the audio latency budget (AUDIO_DELAY_MS on the
-      // downlink) has no room for retransmission, so a lost frame is
-      // lost — FEC lets the decoder reconstruct it from the redundancy
-      // of the following frames instead (docs/dev/latency-optimization.md
-      // §2 step 1). Costs bitrate; worth it on lossy paths.
-      codec: {
-        mime: "opus",
-        // 20 ms frames: two frames per 40 ms ring floor, gentle drain
-        // ratio (excess/floor = 0.5), fewer encode/insert/publish
-        // events; a lost frame is a 20 ms gap, reconstructed by FEC
-        // (docs/dev/latency-optimization.md §8 finding 4).
-        frameDuration: Net.Time.Milli(20),
-        // 48 kbps: the stock 32 kbps starved the in-band FEC layer —
-        // LBRR redundancy barely fits at 10 ms frames, so "lost"
-        // frames were never reconstructed. 48 k gives the redundancy
-        // room (docs/dev/latency-optimization.md §8 finding 2).
-        bitrate: 48_000,
-        useinbandfec: true,
-        packetlossperc: 10,
-      },
-    });
-  }
-
   /** Swap the camera mid-call WITHOUT touching the broadcast: the new
    *  track rides the existing capture's live source signal, so the
    *  rendition, its net track producer and the catalog all keep their
@@ -485,7 +419,14 @@ export class MoqCall {
    *  config, which rewrites the catalog's description and makes every
    *  receiver rebuild its decoder pipeline mid-call — the real-device
    *  half of the same bug. */
-  swapVideo(track: MediaStreamTrack, on: boolean): void {
+  /** Toggle the camera rendition's catalog presence (camera off → the `v`
+   *  rendition is omitted, so receivers' `v` subscriptions abort and their
+   *  decoded-frame count plateaus; camera on → it is re-announced). The
+   *  screen rendition lives on its own hang and is untouched. */
+  setVideoEnabled(on: boolean): void {
+    this.videoEnabled?.set(on);
+  }
+  swapVideo(track: MediaStreamTrack): void {
     if (this.videoSource && this.videoCapture && this.cameraBudget) {
       // Scale the new camera onto the call's fixed encode geometry — the
       // encoder cannot tell a device switch happened (swap comment) — at
@@ -506,18 +447,6 @@ export class MoqCall {
       // rendition now. A catalog change on a live hang re-routes it and
       // receivers re-subscribe — the one-time cost of adding a camera.
       this.buildVideo(track);
-    }
-    // Re-apply the camera toggle so an off camera stays off across the
-    // swap (the gate signal persists across device changes).
-    this.videoEnabled?.set(on);
-  }
-
-  /** Swap the microphone mid-call (see `swapVideo`). */
-  swapAudio(track: MediaStreamTrack): void {
-    if (this.audioSource && this.audioCapture) {
-      this.audioSource.set(track as Publish.Audio.StreamTrack);
-    } else {
-      this.buildAudio(track);
     }
   }
 
@@ -612,7 +541,7 @@ export class MoqCall {
           }
         }
         if (__CAMPFIRE_DEBUG__) {
-          setHook({
+          setSessionHook("video", {
             stats: {
               estimatedSendRate: s.estimatedSendRate ?? null,
               bytesSent: s.bytesSent ?? null,
@@ -620,12 +549,12 @@ export class MoqCall {
             },
             enc: {
               cam: this.videoEncoder?.out.stats.peek() ?? null,
-              aud: this.audioEncoder?.out.stats.peek() ?? null,
-              audActive: this.audioEncoder?.out.active.peek() ?? null,
+              aud: null,
+              audActive: null,
             },
             cat: {
               v: this.videoEncoder?.out.catalog.peek() ?? null,
-              a: this.audioEncoder?.out.catalog.peek() ?? null,
+              a: null,
             },
           });
         }
@@ -639,20 +568,14 @@ export class MoqCall {
     this.statTimer = window.setInterval(() => void sample(), 1000);
   }
 
-  /** Gate the uplink camera rendition (camera off / auto voice-only: the
-   *  rendition is omitted from the catalog, so subscribers stop receiving
-   *  video instead of black frames). */
-  setVideoEnabled(on: boolean): void {
-    this.videoEnabled?.set(on);
-  }
-
   /** Register the screen-share rendition `s` on its **own** hang
    *  (`<base>.screen.hang`, a separate broadcast). Keeping it off the
-   *  camera/mic hang is the fix: adding `s` to that hang's catalog would
-   *  re-announce it, the SFU would re-route it, and the receivers' existing
-   *  `v`/`a` subscriptions would die (issues.md "screenshare broken"). A
-   *  distinct hang never mutates the main catalog. The receiver's screen
-   *  gate (`scrEnabled`) follows the separate downlink broadcast. */
+   *  camera hang is the fix: adding `s` to that hang's catalog would
+   *  re-announce it, the SFU would re-route it, and the receivers'
+   *  existing `v` subscription would die (issues.md "screenshare
+   *  broken"). A distinct hang never mutates the main catalog. The
+   *  receiver's screen gate (`scrEnabled`) follows the separate
+   *  downlink broadcast. */
   startScreen(stream: MediaStream): void {
     if (this.screenEncoder || !this.origin || !this.baseName) return;
     const track = stream.getVideoTracks()[0];
@@ -723,11 +646,6 @@ export class MoqCall {
     this.videoSize = null;
     this.framePumpCancel?.();
     this.framePumpCancel = null;
-    this.audioEncoder?.close();
-    this.audioEncoder = null;
-    this.audioCapture?.close();
-    this.audioCapture = null;
-    this.audioSource = null;
     this.broadcast?.close();
     this.broadcast = null;
     this.session?.close();
@@ -744,7 +662,7 @@ export class MoqCall {
     this.estimate.set(undefined);
     this.lastBytesSent = null;
     this.lastStatMs = null;
-    setHook({ state: "stopped" });
+    setSessionHook("video", { state: "stopped" });
   }
 
   /** Create (or reuse) the downlink pipeline for a participant (the
@@ -754,16 +672,17 @@ export class MoqCall {
     return this.downlinkMgr!.add(id);
   }
 
+  /** The video side of the merged e2e downlink hook (the manager merges
+   *  it with the audio session's snapshot; manager.ts
+   *  `refreshMoqDownHook`). */
+  snapshot(id: string): Partial<MoqDownHook> | null {
+    return this.downlinkMgr?.snapshot(id) ?? null;
+  }
+
   /** Remove a participant's downlink (they left the call). */
   removeParticipant(id: string): void {
     this.rosterSize = Math.max(1, this.rosterSize - 1);
     this.downlinkMgr!.remove(id);
-  }
-
-  /** Silent zone (README roadmap "Map enhancements"): mute this
-   *  participant's downlink audio (their video keeps rendering). */
-  setMuted(id: string, on: boolean): void {
-    this.downlinkMgr!.setMuted(id, on);
   }
 
   /** Current state of a downlink, or null when none is wired. */

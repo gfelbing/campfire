@@ -392,17 +392,27 @@ function rssKb() {
   }
 }
 
-/** `window.__campfire_moq` (the session debug hook), or undefined. */
+/** `window.__campfire_moq` (the video session's debug hook), or undefined. */
 const moqHook = (page) => page.evaluate(() => window.__campfire_moq);
+/** `window.__campfire_moq_audio` (the audio session's debug hook — the
+ *  audio/video connection split, docs/dev/latency-optimization.md §11),
+ *  or undefined. */
+const moqAudioHook = (page) => page.evaluate(() => window.__campfire_moq_audio);
 
-/** The uplink catalog snapshot (debug builds only): what the hang
- *  advertises for the camera/mic renditions. A device switch must not
- *  move it — that's the churn the SFU reacts to (see the step-8b/8c
- *  assertions below). Returns just the codec/description/dimensions so
- *  a plain deep-compare catches every identity-relevant change. */
+/** The uplink catalog snapshot (debug builds only): what the camera
+ *  hang and the audio hang advertise for their renditions. A device
+ *  switch must not move it — that's the churn the SFU reacts to (see the
+ *  step-8b/8c assertions below). The two sessions publish their halves
+ *  on separate hooks (video: `cat.v`, audio: `cat.a`); merge them so the
+ *  assertion sees the full uplink. Returns just the codec/description/
+ *  dimensions so a plain deep-compare catches every identity-relevant
+ *  change. */
 const uplinkCat = async (page) => {
-  const h = await moqHook(page);
-  return h?.cat ?? null;
+  const [v, a] = await Promise.all([moqHook(page), moqAudioHook(page)]);
+  const vc = v?.cat ?? null;
+  const ac = a?.cat ?? null;
+  if (!vc && !ac) return null;
+  return { ...(vc ?? {}), ...(ac ?? {}) };
 };
 /** Publish-aborts accumulated on the SWAPPING page only: B's own
  *  media-control toggles (step 8's camera off/on) legitimately churn and
@@ -814,6 +824,18 @@ async function assertDownlinkLive(page, label, timeoutMs) {
     }, "B's session live", 30_000);
     console.log(`   A: ${hookA.name} (${hookA.version})`);
     console.log(`   B: ${hookB.name} (${hookB.version})`);
+    // The audio sessions ride their own connections (the split, §11):
+    // both must come up, or the audio downlinks below never go live.
+    const hookAa = await waitUntil(async () => {
+      const h = await moqAudioHook(pageA);
+      return h && h.state === "live" ? h : undefined;
+    }, "A's audio session live", 30_000);
+    const hookBa = await waitUntil(async () => {
+      const h = await moqAudioHook(pageB);
+      return h && h.state === "live" ? h : undefined;
+    }, "B's audio session live", 30_000);
+    console.log(`   A audio: ${hookAa.name} (${hookAa.version})`);
+    console.log(`   B audio: ${hookBa.name} (${hookBa.version})`);
 
     // Uplink scaling (issues.md "videostreams should scale to throughput"):
     // the ~1 Hz stats poll must produce a send-rate estimate. In browsers
@@ -839,11 +861,12 @@ async function assertDownlinkLive(page, label, timeoutMs) {
         throw new Error(`uplink estimate never appeared: ${JSON.stringify(h?.stats ?? null)}`);
       }
     }
-    // Encoder diagnostic: audio encoder output over 3 s. Distinguishes a
+    // Encoder diagnostic: audio encoder output over 3 s (the mic rides
+    // the audio session's hang now — the split, §11). Distinguishes a
     // capture/encode problem (frames stall) from a delivery/decode one.
-    const aud0 = await pageA.evaluate(() => window.__campfire_moq?.enc?.aud ?? null);
+    const aud0 = await pageA.evaluate(() => window.__campfire_moq_audio?.enc?.aud ?? null);
     await sleep(3000);
-    const aud1 = await pageA.evaluate(() => window.__campfire_moq?.enc?.aud ?? null);
+    const aud1 = await pageA.evaluate(() => window.__campfire_moq_audio?.enc?.aud ?? null);
     if (aud0 && aud1) {
       console.log(
         `   A audio encoder: ${aud1.frames - aud0.frames} frames / ${aud1.bytes - aud0.bytes} B in 3 s`,
@@ -1313,7 +1336,7 @@ async function assertDownlinkLive(page, label, timeoutMs) {
     // subscriptions the moment the share started).
     const base = await soleDown(pageA);
     console.log(
-      `   base before share: frames ${base?.frames}, audio ${base?.audioBytes} B`,
+      `   base before share: frames ${base?.frames}, audio ${base?.audioBytes} B, delay ${base?.delay} ms, jitter ${base?.jitter} ms`,
     );
     await pageB.$eval("#screen-btn", (el) => el.click());
     await waitUntil(async () => (await callBtn(pageB, "screen"))?.on === true, "B's share on", 15_000);
@@ -1326,9 +1349,21 @@ async function assertDownlinkLive(page, label, timeoutMs) {
     // Hold the share and assert the camera and audio kept flowing under
     // it: frame counts and audio bytes must keep rising, not plateau.
     // (temporary progress logging while root-causing the step 7 timeout)
+    // §11 acceptance samples (docs/dev/latency-optimization.md §11): the
+    // sharer's audio delay/jitter at the receiver, gathered while the
+    // screen upload runs and asserted at the end of the share. Declared
+    // here (not in the polling block below) so the gate can see them.
+    const shareDelays = [];
+    const shareJitters = [];
     {
       const end = Date.now() + 30_000;
       let done;
+      // §11 acceptance (docs/dev/latency-optimization.md): the sharer's
+      // audio delay/jitter at the receiver must sit at the no-share
+      // baseline while the screen upload runs — the audio rides its own
+      // QUIC connection, so the screen can only push it back if the two
+      // share a congestion window (the pre-split behavior). Sampled on
+      // the 5 s poll below.
       while (Date.now() < end) {
         const d = await soleDown(pageA);
         if (
@@ -1340,9 +1375,18 @@ async function assertDownlinkLive(page, label, timeoutMs) {
           break;
         }
         if (d) {
+          shareDelays.push(d.delay);
+          shareJitters.push(d.jitter);
           const [aeB, hB, dbgA] = await Promise.all([
             pageB.evaluate(() => window.__aeEncodes ?? -1),
-            pageB.evaluate(() => window.__campfire_moq?.enc ?? null),
+            // B's encoders: camera on the video session's hook, mic on
+            // the audio session's (the split, §11) — merge for the log.
+            pageB.evaluate(() => {
+              const v = window.__campfire_moq?.enc ?? null;
+              const a = window.__campfire_moq_audio?.enc ?? null;
+              if (!v && !a) return null;
+              return { ...(v ?? {}), ...(a ?? {}) };
+            }),
             pageA.evaluate(() => ({
               ins: window.__cfMIns ?? -1,
               wl: window.__cfWl ?? null,
@@ -1387,6 +1431,31 @@ async function assertDownlinkLive(page, label, timeoutMs) {
     const during = await soleDown(pageA);
     console.log(
       `   during share: camera ${during.frames} (was ${base.frames}), audio ${during.audioBytes} B (was ${base.audioBytes})`,
+    );
+    // The §11 gate: worst sampled delay during the share vs the pre-share
+    // baseline. The e2e environment's 200 ms audio floor
+    // (`window.__campfire_audio_ms`) sets the baseline's scale, so the
+    // margin is relative (the pre-split regression pushed the sharer's
+    // delay seconds over baseline under the screen upload — anything at
+    // 1.5×/+150 ms still catches it without flaking on a 200 ms floor).
+    shareDelays.push(during.delay);
+    shareJitters.push(during.jitter);
+    const worstDelay = Math.max(...shareDelays);
+    const delayAllowed = Math.max(base.delay + 150, base.delay * 1.5);
+    if (worstDelay > delayAllowed) {
+      throw new Error(
+        `sharer's audio delay degraded under the screen share (baseline ${base.delay} ms, worst ${worstDelay} ms, allowed ≤ ${delayAllowed} ms): ${shareDelays.join(", ")} ms`,
+      );
+    }
+    const worstJitter = Math.max(...shareJitters);
+    const jitterAllowed = Math.max(base.jitter * 2, 100);
+    if (worstJitter > jitterAllowed) {
+      throw new Error(
+        `sharer's audio jitter degraded under the screen share (baseline ${base.jitter} ms, worst ${worstJitter} ms, allowed ≤ ${jitterAllowed} ms)`,
+      );
+    }
+    console.log(
+      `   sharer's audio under share: delay ${worstDelay} ms (base ${base.delay}, ≤ ${delayAllowed}), jitter ${worstJitter} ms (base ${base.jitter}, ≤ ${jitterAllowed})`,
     );
     // Stop the share: the screen hang is unannounced and the tile drops.
     await pageB.$eval("#screen-btn", (el) => el.click());

@@ -694,3 +694,141 @@ high and decays monotonically points at the anchor (Shape B/C).
 - Manual: the first seconds of a two-tab call stay within ~300 ms of
   the steady-state numbers; the tile numbers don't swing.
 
+
+## 11. Sharer's audio degrades while screen-sharing (step 12)
+
+Observation: while a participant shares their screen, THEIR audio arrives with
+bad delay/jitter at every receiver (not the sharer's own playback). Audio is
+the priority medium; screen sharing must not degrade it.
+
+**Status: implemented.** The 11.2 design landed as the audio/video connection
+split: `client/src/call/audio.ts` (`AudioCall`) owns the audio session — the
+`.a.hang` uplink and the audio downlinks (adaptive delay, meter, watchdogs
+moved with it); `moq.ts`/`downlink.ts` keep the video session (camera +
+screen + video downlinks). The manager is the single writer of the merged
+`window.__campfire_moq_down` hook (both sessions expose a `snapshot()`;
+`delay`/`jitter` keep their pre-split audio semantics). The e2e gate is
+`tools/e2e/moq.js` step 7 (worst delay/jitter during the share vs the
+pre-share baseline). No server or protocol change (the `ticket` request/
+reply already exists; admission is ticket→origin with no path check).
+
+### 11.1 Root causes (ranked, with evidence in the shipped stack)
+
+1. **No wire priority on the sharer's uplink — FIFO behind the screen.**
+   The sharer's audio, camera and screen all ride one WebTransport/QUIC
+   connection. moq-lite *does* negotiate track priority (audio 80 > video 60,
+   `PRIORITY` in `@moq/hang`) and the publisher ranks every group stream via
+   `setPriority(sendOrder(...))` — but `@moq/net` `stream.js` documents that
+   Chrome does not implement `sendOrder` on WebTransport send streams ("this
+   just sets an ignored property"). So on the uplink, the ~48 kbps audio
+   frames are FIFO-scheduled against a screen rendition that can push up to
+   800 kbps plus full-frame keyframe bursts. Under any uplink pressure the
+   audio waits behind the screen bytes it cannot overtake. (The downlink is
+   slightly better off: the SFU's group-opens are priority-ordered —
+   `h3wt.rs` comment — but `set_priority` is still a no-op on opened
+   streams.)
+2. **The screen encoder runs at native display resolution.**
+   `startScreen` (`client/src/call/moq.ts`) sets `keyframeInterval` /
+   `frameRate` / `maxBitrate` but no `maxPixels`, and `getScreenMedia`
+   (`media.ts`) requests no size constraints. The library's resolution
+   fallback is then `track width × height` (verified in `@moq/publish`
+   `encoder`: `maxPixels ?? constraint-max ?? native`) — i.e. 1080p/1440p/4K
+   of encode work, per-frame canvas copies at that size, and 2 s keyframe
+   bursts proportional to it. Capture is unconstrained to 30 fps while the
+   encoder targets 15, so worst case the encoder works at double rate. On
+   any machine without a matching hardware codec this is software (vp8/
+   OpenH264) — pixels × fps of main-thread CPU.
+3. **Main-thread starvation of the audio path.**
+   Audio capture is worker-based, but framing, Opus encoding and group
+   emission run on the main thread. While the screen pipeline (frame decode,
+   native-size canvas draw, encode queue, 1 Hz stats poll) and its periodic
+   spikes own the main thread, the sharer's audio frames are framed and
+   published late/bursty — the SFU and the receivers then see exactly the
+   reported signature: the sharer's audio delay rises and jitter grows.
+4. **Known screen-encoder reconfigure churn (§9.2.2 follow-up).**
+   The screen-share encoder still rebuilds ~10× per share (the encode effect
+   re-runs on per-frame signal changes and reconfigures with an identical
+   config). Each reconfigure = codec flush + keyframe burst + CPU spike →
+   recurring audio jitter while sharing. Tracked, unfixed.
+5. **Audio reserves nothing of the uplink estimate.**
+   `moq.ts` feeds the whole `estimatedSendRate` into the `Bandwidth.Allocator`
+   that the camera and screen encoders share (max-min fair); audio "does not
+   reserve". Video targets can therefore equal the full uplink, leaving
+   audio to ride on leftover window — fine when uncongested, the first thing
+   that dies when the uplink is tight (mobile).
+
+### 11.2 Plan: priority by connection isolation
+
+The real gap is 11.1-1: the browser exposes **no** stream priority on
+WebTransport (Chrome ignores `sendOrder`; it is unimplemented everywhere, so
+no amount of app-level ordering inside one connection helps — queued bytes
+behind a screen burst still wait for its ACKs). The only hard priority a
+browser can express is **connection isolation**: every WebTransport session
+is its own congestion window / flow control / retransmission queue, so a
+connection carrying *only audio* can never wait behind video.
+
+Rejected alternatives, for the record:
+
+- WebSocket (TCP): one ordered stream per connection, head-of-line over
+  everything, no datagrams — strictly worse; priority would again mean
+  separate connections, with a more expensive stack.
+- WebRTC data channels: the one browser API with a priority attribute
+  (`RTCDataChannelInit.priority`), but it means a second media stack
+  (DTLS/ICE termination in Rust, SDP signaling) and running moq-lite in
+  single-stream mode — losing per-track streams **and** datagrams (the
+  future loss fix). Priority is per-*channel*, i.e. separation again, with
+  all the baggage.
+
+**Design (symmetric, both directions):**
+
+1. **Uplink: the audio hang moves to its own session.**
+   - New hang `call/<room>/<id>.a.hang` (rendition `a`) published on a
+     second `/moq/{ticket}` session; the main hang keeps only the video
+     renditions (`v`, and `s` on the screen hang as today).
+   - A *separate* hang, not the audio rendition of the existing hang moved
+     between sessions: the camera/mic catalog is never re-announced, so
+     share start/stop and video reconnections keep zero churn on each other
+     (§5/§9.2.2 churn trap). The audio hang is announced once at call
+     start and stays static for the call.
+   - Server: **no code change.** `session.rs` admission is ticket → call
+     origin with no path check; the second single-use ticket rides the
+     existing `requestTicket`/`ticket` flow (it already mints for live
+     members). Cost: +1 QUIC connection per participant (20 at the cap).
+   - A/V sync untouched: both hangs timestamp on the shared
+     `performance.now()*1000` epoch; receivers already run decoupled
+     audio/video Sync clocks.
+   - The video connection's allocator no longer has to reserve headroom
+     for audio (11.1-5 goes away with it). The 11.1-2/3 CPU work
+     (native-resolution screen encode, reconfigure churn) remains worth
+     doing as a CPU fix, not a priority fix.
+2. **Downlink: the receiver subscribes audio hangs on its own session.**
+   - Same ticket flow: a second session per participant whose
+     subscriptions are the `.a.hang` tracks only; camera/screen
+     subscriptions stay on the main session. The `h3wt` `set_priority`
+     no-op stops mattering for audio — the audio bytes are the only bytes
+     in that window.
+   - Bonus: audio up- and downlinks become independent of the video
+     connection dying in either direction (the per-session
+     `requestTicket` recovery already exists; it extends per session).
+3. **Protocol/docs:** hang naming in `crates/campfire-protocol` +
+   `docs/arch/moq-sfu.md`; e2e harness (`tools/e2e/moq.js`, `moqn.js`):
+   second connection + the audio hang.
+
+**Acceptance:** sharer sharing + speaking: the sharer's audio
+`delay`/`jitter` at every receiver sits at the no-share baseline (±50 ms
+delay, jitter ≤ 2×) — with the screen live, under uplink pressure, and
+with the video connection dropped mid-share (audio must not move).
+
+**Still an epic (no longer in audio's path):** server-side stream priority
+(h3 `set_priority`) — only needed to make the *video* renditions well
+behaved under a saturated video connection; and the datagram-audio wire
+change (§2 step 4) remains the loss-mitigation upgrade.
+
+### 11.3 Explicitly not the fix
+
+- Lowering the screen `maxBitrate` further: moves bytes, not CPU (the §9.2
+  finding); the 800 kbps cap already exists.
+- Retuning the screen encoder mid-share for roster size: catalog churn (§5
+  NOTE) — the budget is chosen once at share start, like the camera.
+- Dropping the camera while sharing: product decision against it (others see
+  both); and it would not fix the CPU/wire contention for the audio.
