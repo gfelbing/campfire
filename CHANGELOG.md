@@ -4,6 +4,60 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.33] — 2026-12-03
+
+The two-connection release: audio in calls rides its own QUIC
+connection, so the sharer's screen upload can no longer crowd their
+mic — the case where the sharer's audio arrived late and jittery at
+every receiver while they shared.
+
+### Changed
+
+- The audio/video connection split: each participant now opens a
+  second MoQ/WebTransport session (`client/src/call/audio.ts`) that
+  carries the mic uplink and all audio downlinks. A browser cannot
+  prioritize streams inside a WebTransport session — Chrome ignores
+  `sendOrder` on WebTransport send streams and the SFU cannot
+  re-prioritize already-open QUIC streams — so the sharer's ~48 kbps
+  audio frames were FIFO-scheduled behind a screen rendition that can
+  push up to 800 kbps plus full-frame keyframe bursts. Every WebTransport
+  session is its own congestion window, so a connection carrying only
+  audio can never wait behind video; this is the only hard priority a
+  browser can express. `moq.ts`/`downlink.ts` keep the video session
+  (camera + screen + their downlinks). No server or wire change: the
+  `ticket` request/reply already existed, and admission is ticket→origin
+  with no path check.
+- The mic publishes a new `.a.hang` (rendition `a`) instead of moving
+  the `a` rendition out of the camera hang, so the camera hang's
+  catalog stays static for the peer's whole call: starting/stopping a
+  share, swapping devices or toggling the camera never re-announces
+  the audio hang — catalog churn is the trap (config change →
+  re-announce → SFU re-route → every subscription aborts).
+- The audio downlinks carry their watchdogs with the split (delivery-
+  frozen pulse, decode-frozen rebuild, adaptive delay raise), and the
+  playout `delay`/`jitter` numbers keep their pre-split semantics. Both
+  sessions stamp timestamps from the shared `performance.now()` epoch
+  (the hang root catalog's `clock` mapping is derived from
+  `performance.timeOrigin` per page), so the a/v offset is still
+  measured on one wall clock, not the transport.
+- If the audio session drops mid-call (network, server close), the
+  manager requests a fresh ticket and restarts it; a clean `stop()`
+  does not trigger the restart.
+- The debug hooks split per session — `window.__campfire_moq` (video)
+  and the new `window.__campfire_moq_audio` (audio) — and the manager
+  is the single writer of the merged `window.__campfire_moq_down`, so
+  the per-peer `status` cannot race between the two sessions.
+- The e2e MoQ suite (`tools/e2e/moq.js`) waits for both audio sessions
+  to go live, merges `cat.v`/`cat.a` for the uplink-catalog churn
+  assertion, and gains the §11 acceptance gate: the sharer's audio
+  delay/jitter at the receiver must sit at the no-share baseline while
+  the screen upload runs.
+- Docs: `docs/dev/latency-optimization.md` records §11 (the ranked
+  root causes — from the missing uplink priority to main-thread
+  starvation and the screen encoder's reconfigure churn — and the
+  connection-isolation design, with the rejected alternatives), and
+  the MoQ SFU / protocol docs describe the `.a.hang`.
+
 ## [0.0.32] — 2026-12-02
 
 The no-chat release: campfire is a place to meet, not a chat tool.
