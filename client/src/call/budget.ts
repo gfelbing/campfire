@@ -11,9 +11,12 @@
  *
  * Bounds *egress by design*: at the 10-participant call cap, every
  * receiver would otherwise aggregate all nine uplinks. Small calls keep
- * the tile-sized baseline (320×240@20, 0.5 Mbps camera, 0.8 Mbps screen);
- * large calls halve the frame rate and the bitrate (camera + screen
- * ≤ ~1 Mbps combined, audio aside).
+ * the tile-sized camera baseline (320×240@20, 0.5 Mbps) next to a
+ * 1920×1080@30 screen at 3 Mbps — screen content needs a real pixel
+ * budget for text (the old 0.8 Mbps rendered as blocky as the camera,
+ * and a 1280 cap looked soft once the tile went full screen);
+ * large calls drop the camera to 15 fps and the screen to 2 Mbps
+ * (camera + screen ≤ 2.4 Mbps combined, audio aside).
  */
 
 export interface VideoBudget {
@@ -32,6 +35,6 @@ export const LARGE_CALL_AT = 6;
 /** The uplink budget for a call of `participants` (us included). */
 export function videoBudget(participants: number): VideoBudget {
   return participants < LARGE_CALL_AT
-    ? { frameRate: 20, camera: 500_000, screen: 800_000 }
-    : { frameRate: 15, camera: 400_000, screen: 400_000 };
+    ? { frameRate: 20, camera: 500_000, screen: 3_000_000 }
+    : { frameRate: 15, camera: 400_000, screen: 2_000_000 };
 }

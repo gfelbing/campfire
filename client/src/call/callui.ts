@@ -383,12 +383,32 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
         rtt: number | null;
         audioOn: boolean;
         videoOn: boolean;
-        /** Decoded resolution, px (0x0 until the first frame). */
+        /** Decoded resolution, px (0x0 until the first frame) — the
+         *  screen tile reads the screen canvas' size, not the camera's. */
         width: number;
         height: number;
       }
       const views: View[] = [];
       for (const p of peers) {
+        // The shared screen is the primary content: it sorts above the
+        // sharer's camera tile (and the screen tile itself grows to fill
+        // the column, style.css .theater-tile.screen).
+        if (p.screen) {
+          views.push({
+            key: `${p.id}:scr`,
+            name: p.name,
+            screen: true,
+            canvas: p.screen,
+            state: p.state,
+            delayVideo: p.delayVideo,
+            delayAudio: p.delay,
+            rtt: p.rtt,
+            audioOn: true,
+            videoOn: true,
+            width: p.screenWidth,
+            height: p.screenHeight,
+          });
+        }
         views.push({
           key: `${p.id}:cam`,
           name: p.name,
@@ -403,22 +423,6 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
           width: p.width,
           height: p.height,
         });
-        if (p.screen) {
-          views.push({
-            key: `${p.id}:scr`,
-            name: p.name,
-            screen: true,
-            canvas: p.screen,
-            state: p.state,
-            delayVideo: p.delayVideo,
-            delayAudio: p.delay,
-            rtt: p.rtt,
-            audioOn: true,
-            videoOn: true,
-            width: p.width,
-            height: p.height,
-          });
-        }
       }
       const seen = new Set<string>();
       for (const v of views) {

@@ -694,6 +694,9 @@ export class AudioCall {
             cam: null,
             aud: this.encoder?.out.stats.peek() ?? null,
             audActive: this.encoder?.out.active.peek() ?? null,
+            // The audio session never publishes video renditions.
+            scr: null,
+            scrActive: null,
           },
           cat: {
             v: null,

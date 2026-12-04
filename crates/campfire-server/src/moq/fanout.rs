@@ -15,6 +15,7 @@ use std::{
 };
 
 use moq_net::origin::Producer;
+use tracing::{debug, warn};
 
 /// Pool settings for a call origin (docs/arch/moq-sfu.md): 10 s of
 /// history keeps fast-start cheap for late joiners (the T7 first-frame
@@ -47,6 +48,7 @@ impl Fanout {
     /// use.
     pub fn origin(&self, call_id: u64) -> Producer {
         let mut origins = self.origins.lock().unwrap();
+        let fresh = !origins.contains_key(&call_id);
         let entry = origins.entry(call_id).or_insert_with(|| {
             let mut config = moq_net::origin::Config::new(moq_net::Hop::random());
             config.pool = moq_net::cache::Pool::new(
@@ -63,13 +65,19 @@ impl Fanout {
                 last_used: Instant::now(),
             }
         });
+        if fresh {
+            debug!(call_id, "moq call origin created");
+        }
         entry.last_used = Instant::now();
         entry.producer.clone()
     }
 
     /// Drop a call's origin (the call ended); a no-op when it is gone.
     pub fn drop_call(&self, call_id: u64) {
-        self.origins.lock().unwrap().remove(&call_id);
+        let mut origins = self.origins.lock().unwrap();
+        if origins.remove(&call_id).is_some() {
+            debug!(call_id, "moq call origin dropped");
+        }
     }
 
     /// Drop origins whose call is no longer live. The world is the source of
@@ -83,7 +91,21 @@ impl Fanout {
     pub fn sweep(&self, live_calls: &[u64]) -> usize {
         let mut origins = self.origins.lock().unwrap();
         let before = origins.len();
-        origins.retain(|call_id, _| live_calls.contains(call_id));
+        let mut dropped: Vec<u64> = Vec::new();
+        origins.retain(|call_id, _| {
+            if live_calls.contains(call_id) {
+                true
+            } else {
+                dropped.push(*call_id);
+                false
+            }
+        });
+        // An origin swept while its call is actually still live is the
+        // SFU-side half of a mid-call media freeze (every subscription
+        // dies until re-announce), so it warns instead of logging away.
+        if !dropped.is_empty() {
+            warn!(?dropped, "moq swept stale call origins");
+        }
         before - origins.len()
     }
 

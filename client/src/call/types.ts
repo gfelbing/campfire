@@ -86,6 +86,11 @@ export interface DownlinkView {
   /** Decoded frame resolution, px (0x0 until the first frame). */
   width: number;
   height: number;
+  /** Same for the screen rendition (its own canvas; 0x0 until the peer
+   *  shares) — the screen tile's resolution label reads these, not the
+   *  camera's (the canvas backing size IS the decoded resolution). */
+  screenWidth: number;
+  screenHeight: number;
 }
 
 /** What the manager reads per AUDIO downlink (the audio session,
@@ -127,11 +132,16 @@ export interface MoqDebugInfo {
   } | null;
   /** Encoder output totals (demand-gated): frozen `aud.bytes` means no
    *  subscriber is attached to the rendition's track, i.e. the uplink
-   *  side of the delivery path is dead. */
+   *  side of the delivery path is dead. `scr`/`scrActive` are the screen
+   *  share's (only while sharing) — the freeze triage reads `scr` frozen
+   *  with `scrActive` true (pipeline stuck) vs `scrActive` false (no
+   *  subscriber: expected in a one-participant call). */
   enc?: {
     cam: { frames: number; bytes: number } | null;
     aud: { frames: number; bytes: number } | null;
     audActive: boolean | null;
+    scr: { frames: number; bytes: number } | null;
+    scrActive: boolean | null;
   } | null;
   /** The uplink catalog's v/a config snapshot, as published on the hang
    *  (debug build): codec + description hex + dimensions/rate. The e2e

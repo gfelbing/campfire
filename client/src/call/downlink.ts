@@ -81,6 +81,12 @@ interface Downlink {
    *  the wall time of the last rebuild (the flap guard). */
   rebuilds: number;
   lastRebuildAt: number;
+  /** Screen-downlink log cadence ("still 320 resolution" triage): ticks
+   *  since the last info line; a line goes out every 5 ticks while the
+   *  peer's screen track is resolved, with the canvas' backing size —
+   *  that size IS the decoded resolution (the renderer tracks it 1:1),
+   *  so 320×240 there is wire truth, not a display scaling. */
+  screenLogTicks: number;
   /** Last status reported to `onDownlinkChange` (transition guard). */
   lastStatus: DownlinkStatus;
   /** Decoder `enabled` gates, owned here so the re-announce guard can
@@ -233,6 +239,7 @@ export class DownlinkManager {
       clockStallSeconds: 0,
       rebuilds: 0,
       lastRebuildAt: 0,
+      screenLogTicks: 0,
       lastStatus: "subscribing",
       camEnabled,
       scrEnabled,
@@ -240,10 +247,21 @@ export class DownlinkManager {
       unsubs: [],
     };
     // Initial gate state, then follow the resolved track as the catalog
-    // changes (screen share starts/stops, camera toggles).
+    // changes (screen share starts/stops, camera toggles). The screen
+    // transition is logged: correlating a freeze with the peer's share
+    // starting/stopping (or a hang re-announce flipping the track) is the
+    // first step of the freeze triage.
+    const scrTrackLog = (t: string | undefined): void => {
+      console.info(
+        `campfire: ${id} screen downlink: ${t === "s" ? "resolved (peer started sharing)" : t === undefined ? "gone (peer stopped sharing)" : `now resolving to ${t}`}`,
+      );
+    };
     d.unsubs.push(
       camSource.out.track.subscribe((t) => camEnabled.set(t === "v")),
-      scrSource.out.track.subscribe((t) => scrEnabled.set(t === "s")),
+      scrSource.out.track.subscribe((t) => {
+        scrEnabled.set(t === "s");
+        scrTrackLog(t);
+      }),
     );
     camEnabled.set(camSource.out.track.peek() === "v");
     scrEnabled.set(scrSource.out.track.peek() === "s");
@@ -294,6 +312,22 @@ export class DownlinkManager {
    *  pulsing an empty hang would churn nothing but cost re-anchors. */
   private checkStalls(): void {
     for (const d of this.downlinks.values()) {
+      // Screen-downlink periodic line (1 Hz loop, every 5 s): the canvas'
+      // backing size is the DECODED resolution (the renderer tracks the
+      // frame size 1:1), so a "the screenshare looks like 320" report is
+      // answered directly — if 1280 arrives on the wire but the tile
+      // looks small, it is a display/CSS story, not a media one.
+      if (d.scrSource.out.track.peek() === "s") {
+        d.screenLogTicks++;
+        if (d.screenLogTicks % 5 === 0) {
+          const st = d.scrDecoder.out.stats.peek();
+          console.info(
+            `campfire: ${d.id} screen downlink: canvas ${d.screenCanvas.width}×${d.screenCanvas.height}, frames ${st?.frameCount ?? 0}, bytes ${st?.bytesReceived ?? 0}`,
+          );
+        }
+      } else {
+        d.screenLogTicks = 0;
+      }
       const camTrack = d.camSource.out.track.peek() === "v";
       const scrTrack = d.scrSource.out.track.peek() === "s";
       if (this.statusOf(d) !== "live" || (!camTrack && !scrTrack)) {
@@ -320,6 +354,11 @@ export class DownlinkManager {
             d.clockStallSeconds = 0;
             d.lastClockMs = null;
             d.stallSeconds = -2; // also cool the delivery watchdog
+            // Freeze triage: bytes arrive but the playhead never moves —
+            // the decode pipeline is stuck; only a full rebuild recovers.
+            console.warn(
+              `campfire: ${d.id} video playhead frozen ${d.clockStallSeconds + 2}s while bytes arrive (decode stuck; cam ${camTrack ? "on" : "off"}, screen ${scrTrack ? "on" : "off"}) — rebuilding downlink #${d.rebuilds}`,
+            );
             this.rebuildDownlink(d.id);
             continue;
           }
@@ -348,10 +387,23 @@ export class DownlinkManager {
             d.lastClockMs = null;
             d.stallSeconds = -2; // also cool the delivery watchdog
             d.stallCycles = 0;
+            // Freeze triage: two pulses failed to revive delivery —
+            // the subscription is dead (a re-announce re-route killed it
+            // and the library never re-subscribed); a full rebuild is the
+            // only recovery.
+            console.warn(
+              `campfire: ${d.id} video delivery frozen, ${d.stallCycles} pulses failed (cam bytes ${camTrack ? d.camDecoder.out.stats.peek()?.bytesReceived ?? 0 : "off"}, screen bytes ${scrTrack ? d.scrDecoder.out.stats.peek()?.bytesReceived ?? 0 : "off"}) — rebuilding downlink #${d.rebuilds}`,
+            );
             this.rebuildDownlink(d.id);
             continue;
           }
           d.stallSeconds = -2; // cooldown: no re-pulse for ~4 s
+          // Freeze triage: which rendition is the one that froze? The
+          // watchdog aggregates cam+screen bytes, so the breakdown says
+          // whether a "frozen camera" is actually a dead screen share.
+          console.warn(
+            `campfire: ${d.id} video delivery frozen 2s (cam bytes ${camTrack ? d.camDecoder.out.stats.peek()?.bytesReceived ?? 0 : "off"}, screen bytes ${scrTrack ? d.scrDecoder.out.stats.peek()?.bytesReceived ?? 0 : "off"}) — re-subscribing (pulse #${d.stallCycles})`,
+          );
           this.schedulePulse(d);
         }
       } else {
@@ -482,6 +534,8 @@ export class DownlinkManager {
       videoDelay: this.delayOf(d, d.sync, d.camDecoder.out.timestamp.peek()),
       width: d.canvas.width,
       height: d.canvas.height,
+      screenWidth: d.screenCanvas.width,
+      screenHeight: d.screenCanvas.height,
     };
   }
 

@@ -224,15 +224,39 @@ export class MoqCall {
   private onEnded?: () => void;
   /** Set by a clean `stop()`: `closed` then reports nothing to `onEnded`. */
   private cleanStop = false;
+  /** The call UI's log line (the screen-share diagnostics ride it too). */
+  private onLog: (text: string) => void;
+  /** The screen-share track (telemetry target of the ~1 Hz stats poll).
+   *  Null when not sharing. */
+  private screenTrack: MediaStreamTrack | null = null;
+  /** Screen-freeze diagnostics (the "screenshare freezes" bug): last
+   *  sampled capture/encode counters and the seconds each has been
+   *  frozen. A frozen capture counter means the browser stopped
+   *  delivering screen frames; a frozen encoder counter with capture
+   *  alive means the encode/publish pipeline is stuck. */
+  private lastScreenCaptured: number | null = null;
+  private lastScreenEncoded: number | null = null;
+  private screenCaptureStallSeconds = 0;
+  private screenEncodeStallSeconds = 0;
+  /** Rolling 5 s window for the periodic screen-share info line (the
+   *  "looks low-res" triage): encoded frames/bytes at the last sample.
+   *  Null until the first sample. */
+  private screenSampleFrames: number | null = null;
+  private screenSampleBytes: number | null = null;
+  private screenSampleCount = 0;
+  /** Unsubscribe from the screen encoder's resolved-config signal
+   *  (released in stopScreen so the closed encoder holds no callback). */
+  private screenResolvedUnsub: (() => void) | null = null;
 
-  private constructor(onEnded?: () => void) {
-    this.onEnded = onEnded;
+  private constructor(opts: { onLog: (text: string) => void; onEnded?: () => void }) {
+    this.onLog = opts.onLog;
+    this.onEnded = opts.onEnded;
   }
 
   /** Open the session and start the uplink. Rejects if the session cannot
    *  be established or the stream has no usable track. */
   static async start(opts: MoqCallOpts): Promise<MoqCall> {
-    const call = new MoqCall(opts.onEnded);
+    const call = new MoqCall(opts);
     setSessionHook("video", { url: opts.url, name: opts.name, version: null, state: "starting", error: null });
     try {
       const origin = new Net.Origin.Producer();
@@ -551,6 +575,8 @@ export class MoqCall {
               cam: this.videoEncoder?.out.stats.peek() ?? null,
               aud: null,
               audActive: null,
+              scr: this.screenEncoder?.out.stats.peek() ?? null,
+              scrActive: this.screenEncoder?.out.active.peek() ?? null,
             },
             cat: {
               v: this.videoEncoder?.out.catalog.peek() ?? null,
@@ -558,6 +584,15 @@ export class MoqCall {
             },
           });
         }
+        // Screen-freeze diagnostics (the "screenshare freezes" bug):
+        // compare the browser's capture counter (the track's
+        // `framesCaptured`/`framesSent`) with the encoder's output
+        // counter, once per second. Frozen capture = the browser stopped
+        // delivering screen frames (display change, capture device
+        // wedged); frozen encoder output with capture alive = the
+        // encode/publish pipeline is stuck. Both warn on the 3 s
+        // transition and repeat every 10 s while the stall holds.
+        this.pollScreenStall(session);
       } catch {
         // getStats() absent or failing: hold the last estimate.
       } finally {
@@ -566,6 +601,103 @@ export class MoqCall {
     };
     void sample();
     this.statTimer = window.setInterval(() => void sample(), 1000);
+  }
+
+  /** One screen-freeze telemetry tick (called at ~1 Hz from the stats
+   *  poll, sharing its 1 s cadence). Swallows every failure: the
+   *  diagnostics must never take the call down. */
+  private async pollScreenStall(session: NonNullable<typeof this.session>): Promise<void> {
+    const track = this.screenTrack;
+    const encoder = this.screenEncoder;
+    if (!track || !encoder || this.session !== session) return;
+    if (track.readyState === "ended") return;
+    const encoded = encoder.out.stats.peek()?.frames ?? null;
+    let captured: number | null = null;
+    let st: {
+      framesCaptured?: number;
+      framesSent?: number;
+      width?: number;
+      height?: number;
+    } | null = null;
+    try {
+      // TS's DOM lib omits MediaStreamTrack.getStats() (and its stats
+      // type); both exist in every shipping browser (the capture-side
+      // freeze telemetry relies on them). Read only the fields we need.
+      st = (await (track as unknown as {
+        getStats(): Promise<NonNullable<typeof st> | undefined>;
+      }).getStats()) ?? null;
+      if (this.session !== session || this.screenTrack !== track) return;
+      captured = st?.framesCaptured ?? st?.framesSent ?? null;
+    } catch {
+      // getStats() unsupported/failing: encode-side telemetry only.
+    }
+    if (captured !== null) {
+      this.screenCaptureStallSeconds =
+        this.lastScreenCaptured !== null && captured === this.lastScreenCaptured
+          ? this.screenCaptureStallSeconds + 1
+          : 0;
+      this.lastScreenCaptured = captured;
+    }
+    if (encoded !== null) {
+      this.screenEncodeStallSeconds =
+        this.lastScreenEncoded !== null && encoded === this.lastScreenEncoded
+          ? this.screenEncodeStallSeconds + 1
+          : 0;
+      this.lastScreenEncoded = encoded;
+    }
+    const say = (n: number, msg: string): void => {
+      // 3 s transition, then every 10 s while the stall holds.
+      if (n >= 3 && (n === 3 || (n - 3) % 10 === 0)) {
+        console.warn(`campfire: ${msg}`);
+        this.onLog(msg);
+      }
+    };
+    // Capture frozen: the browser is not delivering screen frames at
+    // all (a display change or a wedged capture device).
+    say(
+      this.screenCaptureStallSeconds,
+      `screen share: no captured frame for ${this.screenCaptureStallSeconds}s (framesCaptured=${captured ?? "?"}) — the browser stopped delivering screen frames`,
+    );
+    // Encoder frozen while capture is alive: the encode/publish pipeline
+    // is stuck. Only meaningful while the encoder is demand-active —
+    // with no subscriber attached it never encodes (demand gate), which
+    // is normal in a one-participant call, not a stall.
+    if (this.screenCaptureStallSeconds < 3 && encoder.out.active.peek()) {
+      say(
+        this.screenEncodeStallSeconds,
+        `screen share: no encoded frame for ${this.screenEncodeStallSeconds}s (capture OK) — the encode/publish pipeline is stuck`,
+      );
+    }
+    // Periodic info line (every 5 s, only while encoding for a viewer):
+    // the EFFECTIVE encode — the encoder's resolved size + the measured
+    // fps/Mbps — next to the capture's native size. The "looks low-res"
+    // triage reads this in one place: a tiny capture size is the picker
+    // (a window/tab chosen instead of the display, or the width cap not
+    // landing); a small resolved size is the encoder's auto-sizing;
+    // healthy size with low Mbps is the bitrate grant (bandwidth.ts / the
+    // allocator slice).
+    this.screenSampleCount++;
+    const enc = encoder.out.stats.peek();
+    if (enc && this.screenSampleCount % 5 === 0) {
+      const cfg = encoder.out.resolved.peek();
+      const fps =
+        this.screenSampleFrames !== null ? (enc.frames - this.screenSampleFrames) / 5 : 0;
+      const mbps =
+        this.screenSampleBytes !== null ? ((enc.bytes - this.screenSampleBytes) * 8) / 5 / 1e6 : 0;
+      // Skip the line while the demand gate is off (no viewer attached:
+      // nothing to measure yet) — the first line comes with the first
+      // encoded frame.
+      if (fps > 0) {
+        const cfgPart = cfg
+          ? `encode ${cfg.width}×${cfg.height} @ ${((cfg.bitrate ?? 0) / 1e6).toFixed(1)} Mbps cfg`
+          : "encode ?";
+        console.info(
+          `campfire: screen share: capture ${st?.width ?? "?"}×${st?.height ?? "?"} → ${cfgPart}, ${fps.toFixed(1)} fps, ${mbps.toFixed(2)} Mbps actual`,
+        );
+      }
+      this.screenSampleFrames = enc.frames;
+      this.screenSampleBytes = enc.bytes;
+    }
   }
 
   /** Register the screen-share rendition `s` on its **own** hang
@@ -584,6 +716,16 @@ export class MoqCall {
       source: track as Publish.Video.StreamTrack,
     });
     this.screenCapture = capture;
+    // Freeze diagnostics: reset the stall counters and arm the track
+    // telemetry (the ~1 Hz stats poll samples it).
+    this.screenTrack = track;
+    this.lastScreenCaptured = null;
+    this.lastScreenEncoded = null;
+    this.screenCaptureStallSeconds = 0;
+    this.screenEncodeStallSeconds = 0;
+    this.screenSampleFrames = null;
+    this.screenSampleBytes = null;
+    this.screenSampleCount = 0;
     const screen = new Publish.Broadcast({
       origin: this.origin,
       name: Net.Path.from(`${this.baseName}.screen.hang`),
@@ -604,15 +746,31 @@ export class MoqCall {
         // 1 s camera keyframe): 2 s keyframes halve the per-second
         // full-frame cost of what is usually a large, quiet surface.
         keyframeInterval: Net.Time.Milli(2000),
-        // Screen capture targets 15 fps (media.ts); bound it so the
-        // auto-sizing and the bandwidth grant have a ceiling.
-        frameRate: 15,
+        // Screen capture is capped at 1920 wide / 30 fps (media.ts);
+        // bound the encoder the same way so the auto-sizing and the
+        // bandwidth grant have a ceiling and the frame source and the
+        // config agree on the rate.
+        frameRate: 30,
+        maxPixels: 1920 * 1080,
         // Bitrate cap, same rationale as the camera's (a screen burst
         // must not eat the shared window the audio streams need); the
         // cap itself is the build-time budget tier (budget.ts).
         maxBitrate: videoBudget(this.rosterSize).screen,
       },
     });
+    // Log what the encoder resolved (codec, size, rate) — the freeze
+    // triage starts by knowing which path the screen actually takes
+    // (a 1920×1080 hardware H.264/AV1 encode vs a software fallback
+    // behave very differently when they stall).
+    const logResolved = (r: VideoEncoderConfig | undefined): void => {
+      if (!r) return;
+      const msg = `screen encoder: ${r.codec} ${r.width}×${r.height}@${r.framerate} (max ${r.bitrate} bps)`;
+      console.info(`campfire: ${msg}`);
+      this.onLog(msg);
+    };
+    const resolved = this.screenEncoder.out.resolved;
+    logResolved(resolved.peek());
+    this.screenResolvedUnsub = resolved.subscribe(logResolved);
   }
 
   /** Unregister the screen rendition: close its hang so the SFU stops
@@ -625,6 +783,16 @@ export class MoqCall {
     this.screenCapture = null;
     this.screenBroadcast?.close();
     this.screenBroadcast = null;
+    this.screenTrack = null;
+    this.lastScreenCaptured = null;
+    this.lastScreenEncoded = null;
+    this.screenCaptureStallSeconds = 0;
+    this.screenEncodeStallSeconds = 0;
+    this.screenSampleFrames = null;
+    this.screenSampleBytes = null;
+    this.screenSampleCount = 0;
+    this.screenResolvedUnsub?.();
+    this.screenResolvedUnsub = null;
   }
 
   /** Tear everything down and close the session. Idempotent. */
@@ -632,12 +800,7 @@ export class MoqCall {
     this.cleanStop = true;
     this.downlinkMgr?.stop();
     this.downlinkMgr = null;
-    this.screenEncoder?.close();
-    this.screenEncoder = null;
-    this.screenCapture?.close();
-    this.screenCapture = null;
-    this.screenBroadcast?.close();
-    this.screenBroadcast = null;
+    this.stopScreen();
     this.videoEncoder?.close();
     this.videoEncoder = null;
     this.videoCapture?.close();

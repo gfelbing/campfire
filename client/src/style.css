@@ -970,7 +970,8 @@ body {
   color: #e06060;
 }
 
-/* every stream the same size, the column scrolls when it gets too tall */
+/* camera tiles and the local PiP are 16:9; screen tiles grow (see
+   .theater-tile.screen below). The column scrolls when it gets tall. */
 .theater-tiles {
   flex: 1;
   min-height: 0;
@@ -997,6 +998,17 @@ body {
   border-radius: 6px;
   overflow: hidden;
   cursor: pointer;
+}
+
+/* A shared screen is the primary content: the screen tile grows to fill
+   the column's height (camera tiles and the local PiP stay 16:9, the
+   column still scrolls on big calls — min-height keeps the screen
+   readable there). `object-fit: contain` letterboxes off-16:9 screens
+   onto the black tile, so stretching is content-safe. */
+.theater-tile.screen {
+  aspect-ratio: auto;
+  flex: 1 1 auto;
+  min-height: 120px;
 }
 
 .theater-tile video,

@@ -65,6 +65,9 @@ export interface PeerView {
   /** Decoded camera-frame resolution, px (0x0 until the first frame). */
   width: number;
   height: number;
+  /** Decoded screen-frame resolution, px (0x0 until they share). */
+  screenWidth: number;
+  screenHeight: number;
   /** Presence from `call_mute` (default on). */
   audioOn: boolean;
   videoOn: boolean;
@@ -1050,6 +1053,8 @@ export class CallManager {
           jitter: adl?.jitter ?? 0,
           width: dl?.width ?? 0,
           height: dl?.height ?? 0,
+          screenWidth: dl?.screenWidth ?? 0,
+          screenHeight: dl?.screenHeight ?? 0,
           audioOn: pres.audio,
           videoOn: pres.video,
           screenOn: pres.screen,

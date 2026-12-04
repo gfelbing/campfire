@@ -88,10 +88,30 @@ export async function getLocalMedia(prefs: MediaPrefs): Promise<MediaStream> {
 
 /** Acquire the user's screen (or window/tab) for screen sharing (README
  *  roadmap "UI redesign"): the video track rides the uplink's `s`
- *  rendition. */
+ *  rendition. Capped at 1920 wide / 30 fps: the encoder's pixel budget
+ *  (moq.ts `startScreen`) is what scales with pixels × fps, and an
+ *  uncapped 4K capture is the main cost (and a known freeze trigger).
+ *  1920 keeps the full-screen view (90vw) within ~1.2× upscale on a
+ *  1440p display, where text stays readable — 1280 looked soft there.
+ *  No height cap: the screen's aspect is unknown, and 1920 wide at a
+ *  16:10 display is only 1200 tall. */
 export async function getScreenMedia(): Promise<MediaStream> {
-  return navigator.mediaDevices.getDisplayMedia({
-    video: { frameRate: { ideal: 15, max: 30 } },
+  const stream = await navigator.mediaDevices.getDisplayMedia({
+    video: { width: { ideal: 1920, max: 1920 }, frameRate: { ideal: 30, max: 30 } },
     audio: false,
   });
+  // Same advisory-constraint fallback as the camera (getLocalMedia): if
+  // the browser ignored the picker's caps, re-apply them on the track.
+  const video = stream.getVideoTracks()[0];
+  if (video) {
+    try {
+      await video.applyConstraints({
+        width: { max: 1920 },
+        frameRate: { max: 30 },
+      });
+    } catch (e) {
+      console.warn("screen resolution cap rejected:", e);
+    }
+  }
+  return stream;
 }
