@@ -243,26 +243,24 @@ async fn map_or_asset(
         ));
     }
     // Otherwise the remainder after the map id is a file of the map's
-    // directory: longest matching id first (ids may contain slashes).
+    // directory. Longest matching id first: `office/sibling/tiles.png`
+    // belongs to the `office/sibling` map, not to its parent `office`.
     let maps = state.world.maps();
-    for m in maps.all() {
-        let Some(file) = rest.strip_prefix(&m.id).and_then(|r| r.strip_prefix('/')) else {
-            continue;
-        };
-        let Some(bytes) = maps.asset(&m.id, file) else {
-            return Err(StatusCode::NOT_FOUND);
-        };
-        let mime = match file.rsplit('.').next() {
-            Some("png") => "image/png",
-            Some("jpg" | "jpeg") => "image/jpeg",
-            Some("webp") => "image/webp",
-            Some("gif") => "image/gif",
-            Some("json") => "application/json",
-            _ => "application/octet-stream",
-        };
-        return Ok(([(header::CONTENT_TYPE, mime)], Bytes::from(bytes)));
-    }
-    Err(StatusCode::NOT_FOUND)
+    let Some((m, file)) = maps.asset_for(&rest) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let Some(bytes) = maps.asset(&m.id, file) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let mime = match file.rsplit('.').next() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    };
+    Ok(([(header::CONTENT_TYPE, mime)], Bytes::from(bytes)))
 }
 
 /// `GET /api/v1/rooms` → the active rooms with member counts.

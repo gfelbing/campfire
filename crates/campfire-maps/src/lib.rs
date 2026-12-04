@@ -39,9 +39,12 @@ pub struct MapData {
     pub height: u32,
     /// Walkability grid, row-major: `walkable[y * width + x]`.
     walkable: Vec<bool>,
-    /// Spawn point in tile coordinates (tile center). A `start`-marked
-    /// object area (README roadmap "Map enhancements") wins over the map
-    /// center; otherwise the nearest walkable tile to the center.
+    /// Spawn point in tile coordinates. The `start` tile layer (the
+    /// Workadventu.re convention: a tile layer named `start` whose first
+    /// tile marks the spawn) wins, then a `start`-marked object area
+    /// (README roadmap "Map enhancements"), then the map center. A blocked
+    /// candidate point snaps to the nearest walkable tile in an expanding
+    /// ring.
     pub spawn: (f32, f32),
     /// Rectangular zones from object layers (README roadmap "Map
     /// enhancements"): `jitsiRoom` meeting areas, `silentZone` mutes.
@@ -183,24 +186,21 @@ impl MapData {
             Some(_) => return Err(MapError::CollisionSizeMismatch),
             None => vec![true; cells],
         };
-        let spawn = spawn_point(raw.width, raw.height, &walkable)?;
+        // Map-center spawn; a fully blocked map has no spawn at all.
+        let base = spawn_point(raw.width, raw.height, &walkable)?;
         let zones = zones(&raw, raw.width, raw.height);
-        // A `start`-marked object area selects the spawn point (README
-        // roadmap "Map enhancements"): the area's center, snapped to a
-        // walkable tile when the center itself is blocked.
-        let spawn = zones
-            .iter()
-            .find(|z| z.start)
-            .map(|z| {
-                let (zx, zy, zw, zh) = z.rect;
-                let (cx, cy) = (zx + zw / 2.0, zy + zh / 2.0);
-                if walkable_at(raw.width, raw.height, &walkable, cx, cy) {
-                    (cx, cy)
-                } else {
-                    spawn_point(raw.width, raw.height, &walkable).expect("map has a spawn")
-                }
-            })
-            .unwrap_or(spawn);
+        // Spawn sources, in priority order: the `start` tile layer (the
+        // Workadventu.re convention), a `start`-marked object area (README
+        // roadmap "Map enhancements"), the map center. A blocked candidate
+        // point snaps to the nearest walkable tile, ring by ring.
+        let layer_spawn = start_layer_point(&raw, raw.width, raw.height)
+            .map(|p| spawn_around(raw.width, raw.height, &walkable, p.0, p.1).unwrap_or(base));
+        let area_spawn = zones.iter().find(|z| z.start).map(|z| {
+            let (zx, zy, zw, zh) = z.rect;
+            let (cx, cy) = (zx + zw / 2.0, zy + zh / 2.0);
+            spawn_around(raw.width, raw.height, &walkable, cx, cy).unwrap_or(base)
+        });
+        let spawn = layer_spawn.or(area_spawn).unwrap_or(base);
         Ok(Self {
             id: id.to_owned(),
             name: raw.name.unwrap_or_else(|| id.to_owned()),
@@ -234,6 +234,65 @@ impl MapData {
 fn walkable_at(width: u32, height: u32, walkable: &[bool], x: f32, y: f32) -> bool {
     let (x, y) = (x as u32, y as u32);
     (x < width && y < height) && walkable[(y as usize) * width as usize + x as usize]
+}
+
+/// The tile-center point of the first non-zero tile of a tile layer named
+/// `start` (the Workadventu.re spawn-point convention), if any. Group
+/// layers are walked depth-first.
+fn start_layer_point(raw: &RawMap, width: u32, height: u32) -> Option<(f32, f32)> {
+    let cells = (width * height) as usize;
+    fn walk(layers: &[RawLayer], width: u32, cells: usize) -> Option<(f32, f32)> {
+        for l in layers {
+            if l.kind == "group" {
+                if let Some(p) = walk(&l.layers, width, cells) {
+                    return Some(p);
+                }
+            } else if l.kind == "tilelayer"
+                && l.name == "start"
+                && let Some(data) = &l.data
+                && data.len() == cells
+                && let Some(i) = data.iter().position(|&gid| gid != 0)
+            {
+                let (tx, ty) = ((i % width as usize) as u32, (i / width as usize) as u32);
+                return Some((tx as f32 + 0.5, ty as f32 + 0.5));
+            }
+        }
+        None
+    }
+    walk(&raw.layers, width, cells)
+}
+
+/// The point itself (its tile walkable), else the nearest walkable tile
+/// center in an expanding ring around it; `None` on a fully blocked map.
+fn spawn_around(
+    width: u32,
+    height: u32,
+    walkable: &[bool],
+    px: f32,
+    py: f32,
+) -> Option<(f32, f32)> {
+    let (cx, cy) = (px as u32, py as u32);
+    if walkable_at(width, height, walkable, px, py) {
+        return Some((px, py));
+    }
+    let radius = width.max(height) + 1;
+    for r in 1..=radius {
+        for dy in -(r as i32)..=r as i32 {
+            for dx in -(r as i32)..=r as i32 {
+                if dx.abs().max(dy.abs()) != r as i32 {
+                    continue; // only the ring itself
+                }
+                let (x, y) = (cx as i32 + dx, cy as i32 + dy);
+                if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+                    continue;
+                }
+                if walkable[(y as usize) * width as usize + x as usize] {
+                    return Some((x as f32 + 0.5, y as f32 + 0.5));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Rectangular zones from object layers (README roadmap "Map
@@ -389,6 +448,24 @@ impl Maps {
         maps
     }
 
+    /// The map and file for an asset request: `rest` is the URL remainder
+    /// after `/api/v1/maps/`, and it must start with a loaded map id plus a
+    /// `/`. When several ids prefix `rest` (`office` and `office/sibling`),
+    /// the longest wins — the file belongs to the map whose directory it
+    /// sits in, not to a parent map that merely shares the id prefix.
+    pub fn asset_for<'a>(&'a self, rest: &'a str) -> Option<(&'a MapData, &'a str)> {
+        let mut best: Option<(&MapData, &str)> = None;
+        for m in self.maps.values() {
+            let Some(file) = rest.strip_prefix(&m.id).and_then(|r| r.strip_prefix('/')) else {
+                continue;
+            };
+            let longer = best.is_none_or(|(b, _)| m.id.len() > b.id.len());
+            if longer {
+                best = Some((m, file));
+            }
+        }
+        best
+    }
     /// A file belonging to one map's directory (a tileset image, for
     /// example), read from disk. `path` is relative to the map file's
     /// directory; `..` segments are refused.
@@ -584,6 +661,78 @@ mod tests {
     }
 
     #[test]
+    fn start_layer_marks_the_spawn() {
+        // The Workadventu.re convention: a tile layer named `start`, the
+        // first non-zero tile (row-major) marks the spawn point.
+        let mut start = vec![0u32; 64];
+        start[5 * 8 + 2] = 7; // first spawn tile: (2, 5)
+        start[5 * 8 + 3] = 7;
+        let raw = serde_json::json!({
+            "type": "map",
+            "width": 8,
+            "height": 8,
+            "layers": [
+                {"type": "tilelayer", "name": "collision", "width": 8, "height": 8,
+                 "data": vec![0; 64]},
+                {"type": "tilelayer", "name": "start", "width": 8, "height": 8,
+                 "data": start}
+            ]
+        });
+        let m = MapData::parse("s", &serde_json::to_vec(&raw).unwrap()).unwrap();
+        // Tile (2, 5) center — not the map center (4, 4).
+        assert_eq!(m.spawn, (2.5, 5.5));
+    }
+
+    #[test]
+    fn start_layer_beats_the_start_area() {
+        // A map with both conventions: the `start` layer is the spawn.
+        let mut start = vec![0u32; 64];
+        start[10] = 3; // tile (2, 1)
+        let raw = serde_json::json!({
+            "type": "map",
+            "width": 8,
+            "height": 8,
+            "layers": [
+                {"type": "tilelayer", "name": "collision", "width": 8, "height": 8,
+                 "data": vec![0; 64]},
+                {"type": "tilelayer", "name": "start", "width": 8, "height": 8,
+                 "data": start},
+                {"type": "objectgroup", "name": "zones", "objects": [
+                    {"name": "from-conference", "x": 32, "y": 32, "width": 64, "height": 64,
+                     "properties": [{"name": "start", "type": "bool", "value": true}]}
+                ]}
+            ]
+        });
+        let m = MapData::parse("s", &serde_json::to_vec(&raw).unwrap()).unwrap();
+        // Layer tile (2, 1) center, not the area center (2, 2).
+        assert_eq!(m.spawn, (2.5, 1.5));
+    }
+
+    #[test]
+    fn blocked_start_layer_tile_snaps_to_the_nearest_walkable() {
+        let mut start = vec![0u32; 64];
+        start[5 * 8 + 2] = 7; // (2, 5), blocked
+        let mut collision = vec![0u32; 64];
+        collision[5 * 8 + 2] = 1;
+        let raw = serde_json::json!({
+            "type": "map",
+            "width": 8,
+            "height": 8,
+            "layers": [
+                {"type": "tilelayer", "name": "collision", "width": 8, "height": 8,
+                 "data": collision},
+                {"type": "tilelayer", "name": "start", "width": 8, "height": 8,
+                 "data": start}
+            ]
+        });
+        let m = MapData::parse("s", &serde_json::to_vec(&raw).unwrap()).unwrap();
+        // Ring tile next to (2, 5) — not the map center (4, 4).
+        assert!(m.is_walkable(m.spawn.0, m.spawn.1));
+        assert_ne!(m.spawn, (4.0, 4.0));
+        assert!((m.spawn.0 - 2.5).abs() <= 1.0 && (m.spawn.1 - 5.5).abs() <= 1.0);
+    }
+
+    #[test]
     fn start_property_marks_spawn_area() {
         // The property convention: an object not named `start`, carrying
         // a truthy `start` property.
@@ -706,5 +855,49 @@ mod tests {
         let maps = Maps::load(&dir);
         assert!(maps.get("interiors/conference").is_some());
         assert!(maps.asset("interiors/conference", "tiles.png").is_some());
+    }
+
+    /// A map named after its directory collapses to the directory id
+    /// (`office/office.json` → `office`); an asset request for a sibling
+    /// map (`office/sibling/...`) must match the sibling's id, not the
+    /// shorter parent id (tilesets for the sibling are served from the
+    /// same directory).
+    #[test]
+    fn asset_for_prefers_the_longest_map_id() {
+        let dir = std::env::temp_dir().join("campfire-sibling-maps-test");
+        let _ = std::fs::remove_dir_all(&dir); // no stale files from earlier runs
+        std::fs::create_dir_all(dir.join("office")).unwrap();
+        let raw = serde_json::json!({
+            "type": "map", "width": 2, "height": 2, "tilewidth": 32,
+            "layers": [{"type": "tilelayer", "name": "collision",
+                        "width": 2, "height": 2, "data": [0, 0, 0, 0]}]
+        });
+        std::fs::write(
+            dir.join("office").join("office.json"),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("office").join("sibling.json"),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("office").join("tiles.png"), b"png").unwrap();
+        let maps = Maps::load(&dir);
+        // Collapsed ids: the directory map is `office`, the sibling stays
+        // `office/sibling`.
+        assert!(maps.get("office").is_some());
+        assert!(maps.get("office/sibling").is_some());
+        // The sibling's asset names its own id, not the parent's.
+        let (m, file) = maps.asset_for("office/sibling/tiles.png").unwrap();
+        assert_eq!(m.id, "office/sibling");
+        assert_eq!(file, "tiles.png");
+        assert_eq!(maps.asset(&m.id, file), Some(b"png".to_vec()));
+        // The directory map's own asset still resolves to the short id.
+        let (m, file) = maps.asset_for("office/tiles.png").unwrap();
+        assert_eq!(m.id, "office");
+        assert_eq!(file, "tiles.png");
+        // No loaded id prefixes the request → no match.
+        assert!(maps.asset_for("nowhere/tiles.png").is_none());
     }
 }

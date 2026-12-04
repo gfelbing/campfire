@@ -92,8 +92,81 @@ describe("parseMap", () => {
     expect(map.ground[10]).toBe(2);
   });
 
-  it("spawns at the start area's center", () => {
-    expect(map.spawn).toEqual([2, 2]);
+  it("spawns at the start area's center, snapped to walkable", () => {
+    // The area center (2,2) is blocked (collision GID 1), so the spawn
+    // snaps to the nearest walkable ring tile, (1,1) → (1.5, 1.5). Same
+    // formula as the server's spawn, so the first local position matches.
+    expect(map.spawn).toEqual([1.5, 1.5]);
+  });
+});
+
+describe("parseMap start layer", () => {
+  // A 4x4 map with a `start` tile layer (Workadventu.re convention): the
+  // first non-zero tile (row-major) marks the spawn point.
+  const map = parseMap("startlayer", {
+    type: "map",
+    orientation: "orthogonal",
+    width: 4,
+    height: 4,
+    tilewidth: 32,
+    tileheight: 32,
+    layers: [
+      {
+        type: "tilelayer",
+        name: "collision",
+        width: 4,
+        height: 4,
+        data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      },
+      {
+        type: "tilelayer",
+        name: "start",
+        width: 4,
+        height: 4,
+        data: [0, 0, 0, 0, 7, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      },
+    ],
+  });
+
+  it("spawns at the first start tile's center, not the map center", () => {
+    // Index 4 → tile (0, 1).
+    expect(map.spawn).toEqual([0.5, 1.5]);
+  });
+
+  it("the start layer wins over a start object area", () => {
+    const both = parseMap("both", {
+      type: "map",
+      orientation: "orthogonal",
+      width: 4,
+      height: 4,
+      tilewidth: 32,
+      tileheight: 32,
+      layers: [
+        {
+          type: "tilelayer",
+          name: "collision",
+          width: 4,
+          height: 4,
+          data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        },
+        {
+          type: "tilelayer",
+          name: "start",
+          width: 4,
+          height: 4,
+          data: [0, 0, 0, 0, 7, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        },
+        {
+          type: "objectgroup",
+          name: "zones",
+          width: 4,
+          height: 4,
+          objects: [{ name: "start", x: 32, y: 32, width: 64, height: 64 }],
+        },
+      ],
+    });
+    // The layer tile (0,1) center, not the area center (2,2).
+    expect(both.spawn).toEqual([0.5, 1.5]);
   });
 });
 

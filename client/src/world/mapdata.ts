@@ -90,9 +90,10 @@ export interface MapData {
   draw: DrawLayer[];
   /** Object-layer zones (README roadmap "Map enhancements"). */
   zones: Zone[];
-  /** Spawn point in tile coordinates (the `start` area's center, else the
-   *  map center — the server's spawn is authoritative; this is the same
-   *  formula, so the first local position matches). */
+  /** Spawn point in tile coordinates (the `start` layer's first tile, else
+   *  the `start` area's center, else the map center — the server's spawn is
+   *  authoritative; this is the same formula, so the first local position
+   *  matches). */
   spawn: [number, number];
 }
 
@@ -104,6 +105,9 @@ export function parseMap(id: string, raw: TiledMap): MapData {
   const zones: Zone[] = [];
   const collision = new Uint32Array(cells);
   const draw: DrawLayer[] = [];
+  // First non-zero tile (row-major) of a tile layer named `start` — the
+  // Workadventu.re spawn-point convention.
+  let startTile = -1;
   // Walk the layer tree; group layers nest their children (depth-first, so
   // draw order follows the Tiled layer list).
   const visit = (layers: TileLayer[]): void => {
@@ -135,6 +139,9 @@ export function parseMap(id: string, raw: TiledMap): MapData {
         continue;
       }
       if (layer.type !== "tilelayer" || layer.data?.length !== cells) continue;
+      if (layer.name === "start" && startTile < 0) {
+        startTile = layer.data.findIndex((g) => g !== 0);
+      }
       if (layer.name === "ground" || layer.name === "floor1") ground.set(layer.data);
       if (layer.name === "collision" || layer.name === "collisions") {
         collision.set(layer.data);
@@ -146,14 +153,38 @@ export function parseMap(id: string, raw: TiledMap): MapData {
   };
   visit(raw.layers);
   const tilesets: TilesetRef[] = raw.tilesets ?? [];
-  // Spawn: the `start` area's center if walkable, else the map center (the
-  // server's `spawn` is authoritative; this is the same formula, so the
-  // first local position matches the server's).
+  // Spawn (the server's `spawn` is authoritative; this is the same formula,
+  // so the first local position matches the server's): the `start` layer's
+  // first tile (Workadventu.re convention), else the `start` area's center,
+  // else the map center. A blocked candidate point snaps to the nearest
+  // walkable tile in an expanding ring.
+  const at = (x: number, y: number): boolean =>
+    x >= 0 && y >= 0 && x < width && y < height && collision[y * width + x] === 0;
+  const base: [number, number] = [width / 2, height / 2];
+  const spawnAt = (px: number, py: number): [number, number] => {
+    if (at(Math.floor(px), Math.floor(py))) return [px, py];
+    const cx = Math.floor(px);
+    const cy = Math.floor(py);
+    const radius = Math.max(width, height) + 1;
+    for (let r = 1; r <= radius; r++) {
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue; // ring only
+          const x = cx + dx;
+          const y = cy + dy;
+          if (at(x, y)) return [x + 0.5, y + 0.5];
+        }
+      }
+    }
+    return base;
+  };
   const start = zones.find((z) => z.start);
-  let spawn: [number, number] = [width / 2, height / 2];
-  if (start) {
+  let spawn = base;
+  if (startTile >= 0) {
+    spawn = spawnAt((startTile % width) + 0.5, Math.floor(startTile / width) + 0.5);
+  } else if (start) {
     const [sx, sy, sw, sh] = start.rect;
-    spawn = [sx + sw / 2, sy + sh / 2];
+    spawn = spawnAt(sx + sw / 2, sy + sh / 2);
   }
   return {
     id,

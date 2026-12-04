@@ -81,7 +81,12 @@ compiled assets:
 - Special rectangle zones in Tiled object layers drive behaviour:
   `jitsiRoom` (a meeting room: everyone inside is in its call), `silentZone`
   (do-not-disturb), `exitUrl` (walk onto it to navigate to another map), and a
-  `start` object (the spawn point).
+  `start` object (a spawn area). A tile layer named `start` (the
+  Workadventu.re convention) marks the spawn point with its first tile and
+  takes priority over a `start` object.
+- A map file named after its folder (`office/office.tmj`) is the room
+  `office`; siblings in the same folder (`office/sibling.tmj`) stay
+  `office/sibling` and are served from the shared folder.
 - Players open a map at `https://<host>/play/<map-id>` — for example
   `/play/office` or `/play/interiors/conference`. The URL *is* the room:
   reloading or sharing it lands on the same map with the same identity.

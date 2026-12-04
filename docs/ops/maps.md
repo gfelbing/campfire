@@ -42,7 +42,16 @@ Campfire maps are regular **[Tiled](https://mapeditor.org)** maps (`*.json` /
 | `jitsiRoom` (string) | **Meeting room** — everyone inside the rectangle is in the zone's call. It forms with the first occupant; walking in joins. The call area is the zone rectangle, not a circle. |
 | `silentZone` (or truthy `silent`) | **Do not disturb** — occupants never form or join a proximity bubble, drop out of one they were in, are marked with a 🔇 badge, and their audio is muted for everyone nearby. Zone calls are unaffected. |
 | `exitUrl` (string) | Walking onto the object navigates to another map. **Relative to the current map's directory** (`second.tmj` from `office/first` targets `office/second`); a leading `/` targets from the maps root, `..` climbs. A `#fragment` is allowed and ignored. Name and color survive the hop. |
-| name `start` (or truthy `start`) | **Spawn area** — the nearest walkable tile to its center (falling back outward in a ring) is the spawn point, used identically by server and client. |
+| name `start` (or truthy `start`) | **Spawn area** — its center is the spawn point (a blocked center snaps to the nearest walkable tile in an expanding ring), used identically by server and client. A `start` tile layer wins over this. |
+
+## Spawn point
+
+The spawn point for a fresh join, in priority order:
+
+1. **The `start` tile layer** (the Workadventu.re convention): a tile layer
+   named `start`; its first tile (row-major) is the spawn tile.
+2. **A `start` object area** (above).
+3. **The map center**, snapped to the nearest walkable tile the same way.
 
 ## Tilesets
 
