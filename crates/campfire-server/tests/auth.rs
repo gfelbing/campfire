@@ -198,7 +198,7 @@ async fn get3(
 ) -> (u16, http::HeaderMap, String) {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(root.clone()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = campfire_server::tls::ring_provider();
     let mut client_conf = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

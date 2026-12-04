@@ -12,6 +12,16 @@ use anyhow::{Context, Result};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
+/// The stack's crypto provider (ring — quinn's default; the provider
+/// switch lives in this module, see the module doc). One home for the
+/// constructor call: rustls 0.23.48 deprecates the ring provider ("no
+/// support for post-quantum algorithms", steering new code to
+/// aws-lc-rs); suppressed here until the switch is a deliberate change.
+#[allow(deprecated)]
+pub fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Build a plain rustls server config (TLS 1.3, ring provider) with the
 /// given ALPN list. quinn consumes it via [`quinn::crypto::rustls::
 /// QuicServerConfig`]; the TCP TLS front (`bootstrap`) uses it directly.
@@ -20,7 +30,7 @@ pub fn rustls_server_config(
     key: PrivateKeyDer<'static>,
     alpn: Vec<Vec<u8>>,
 ) -> Result<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let mut rustls_conf = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()

@@ -24,7 +24,7 @@ type RespStream = h3::client::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, 
 async fn connect(addr: std::net::SocketAddr, root: &CertificateDer<'static>) -> (H3Conn, SendReq) {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(root.clone()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = campfire_server::tls::ring_provider();
     let mut client_conf = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
