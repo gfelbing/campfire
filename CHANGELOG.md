@@ -4,6 +4,69 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.34] — 2026-12-05
+
+The crisp release: the world renders sharp at any zoom and draws only
+when something actually moved (an idle room costs zero GPU), screen
+shares arrive at 1080p instead of looking as soft as the camera tiles,
+and maps finally speak Workadventu.re — `start` layers and
+folder-named rooms — so existing WA-style maps drop in as rooms.
+
+### Added
+
+- Workadventu.re-style spawn points: a tile layer named `start` takes
+  priority, its first tile marking the spawn; then a `start`-marked
+  object area, then the map center. A blocked candidate snaps to the
+  nearest walkable tile in an expanding ring — server and client share
+  the formula, so the first local position matches the server's
+  authoritative spawn.
+- Folder-named rooms: a map file named after its folder
+  (`office/office.tmj`) is the room `office`; siblings keep their path
+  ids. Asset serving resolves the longest matching map id first, so
+  `office/sibling/tiles.png` belongs to the `office/sibling` map, not
+  its parent (`Maps::asset_for`).
+- An About modal (version, license, third-party BOM, repo link —
+  `client/src/ui/about.ts`), opened from the profile layer's footer and
+  stacked above it (in setup mode the join is awaiting the profile, so
+  it stays open beneath). It closes on Escape or backdrop click, and
+  the profile layer's own Escape is ignored while it is covered.
+- Screen-share freeze telemetry to triage the intermittent freeze:
+  sender-side stall warnings that distinguish capture-stop from
+  encode/publish stop plus a 5 s capture→encode fps/Mbps line,
+  receiver-side decode-frozen and delivery-frozen logs with per-track
+  byte breakdowns, and SFU origin create/drop/sweep logs.
+
+### Changed
+
+- The tile layer bakes into one texture at 2× (single draw call, no
+  sub-pixel seams, and the bake keeps the map crisp at high zoom —
+  nearest filtering at zoom ≥ 1, linear below), and rendering is now
+  on demand: the Pixi ticker is stopped and the rAF loop redraws only
+  when the scene actually changed (local walking, remote-avatar
+  interpolation, camera/zoom movement, bubble/zone rebuilds, badge
+  updates). Battery and idle GPU usage drop to zero in an idle room.
+- Zoom is eased: the wheel sets a target in a 0.5–3× range and the
+  loop approaches it exponentially (frame-rate independent, snapping
+  exactly at the end so the dirtying stops) instead of jumping in 1.1×
+  steps (`client/src/world/zoom.ts`, unit-tested).
+- Screen shares now cap at 1920 wide (1920×1080 pixel budget) @ 30 fps
+  with a 3 Mbps / 2 Mbps (large call) screen bitrate, up from 1280 / 800
+  kbps — the case where shared content looked as soft as the camera
+  tiles. The screen tile also renders full-height above the sharer's
+  camera tile with its own (screen, not camera) resolution label. The
+  camera uplink is unchanged.
+- The dependency line moved again within its pins: the client picks up
+  vite 8.4.1 and globals 17.15.0, the crates.io tree its current set
+  (cc 1.13.0, rcgen 0.14.11, ring 2.1.4, …) with rustls 0.23.48 — which
+  deprecates the ring provider constructor, so it gets one home,
+  `campfire_server::tls::ring_provider()`, shared by the http3/sse/auth
+  test clients. The client stays on TypeScript 6.0.3 (the latest
+  typescript-eslint rejects TS 7.0; support lands with TS ≥ 7.1), and
+  the four vendored forks were re-checked: all four upstream lines are
+  still the newest releases, and the h3-quinn master fixes (#331, #357)
+  ride only with the unreleased h3 0-RTT trait, so the forks stand as
+  vendored.
+
 ## [0.0.33] — 2026-12-03
 
 The two-connection release: audio in calls rides its own QUIC
