@@ -383,6 +383,8 @@ export class AvatarManager {
     r.view.container.destroy({ children: true });
     this.remotes.delete(id);
     this.lastTiles.delete(id);
+    this.prevPos.delete(id);
+    this.prevMoving.delete(id);
   }
 
   /** Toggle the headphone badge on one remote avatar (docs/arch/protocol.md). */
@@ -421,6 +423,11 @@ export class AvatarManager {
 
   /** Last interpolated positions in tile coords (filled by `update`). */
   private lastTiles = new Map<string, [number, number]>();
+  /** Remote ids → whether the previous `update` rendered them moving: the
+   *  moving↔idle edge re-picks the sprite cells and resets the bob, a
+   *  pixel change the position diff can miss when the bob happened to sit
+   *  at (near) zero on the last rendered frame. */
+  private prevMoving = new Map<string, boolean>();
 
   /** The avatars' current positions in tile coords (id → [x, y]). */
   positions(): Map<string, [number, number]> {
@@ -442,20 +449,45 @@ export class AvatarManager {
     return out;
   }
 
-  /** Advance all remote avatars to `nowMs`. */
-  update(nowMs: number, tileSize: number): void {
+  /** Advance all remote avatars to `nowMs`. Returns true when at least one
+   *  avatar produced a visible change — its rendered position moved, or its
+   *  moving state flipped (walk-cycle/idle re-pick, bob reset). The game
+   *  loop feeds this to the on-demand renderer: a fully idle room keeps
+   *  calling `update` every frame but stops re-rendering, so the GPU goes
+   *  quiet (battery, client feedback). */
+  update(nowMs: number, tileSize: number): boolean {
     this.lastTiles.clear();
+    let changed = false;
     for (const [id, r] of this.remotes) {
       const [px, py] = this.interpolated(r, nowMs);
       this.lastTiles.set(id, [px, py]);
+      const prev = this.prevPos.get(id);
+      const prevMoving = this.prevMoving.get(id) ?? false;
+      const movingNow =
+        r.moving && r.snap[r.snap.length - 1] !== undefined &&
+        nowMs - r.snap[r.snap.length - 1]!.t < SNAP_MAX_LAG_MS + 300;
+      if (movingNow || prevMoving) {
+        // While walking the walk cycle re-picks its frame and the bob
+        // oscillates every tick — always a new image. The stop edge is
+        // covered too (see prevMoving).
+        changed = true;
+      } else if (
+        prev !== undefined &&
+        (Math.abs(px * tileSize - prev[0]) > 0.01 ||
+          Math.abs(py * tileSize - prev[1]) > 0.01)
+      ) {
+        changed = true;
+      }
       r.view.setPos(px * tileSize, py * tileSize);
-      const newest = r.snap[r.snap.length - 1];
-      r.view.setMoving(
-        r.moving && newest !== undefined && nowMs - newest.t < SNAP_MAX_LAG_MS + 300,
-        nowMs,
-      );
+      r.view.setMoving(movingNow, nowMs);
+      this.prevPos.set(id, [px * tileSize, py * tileSize]);
+      this.prevMoving.set(id, movingNow);
     }
+    return changed;
   }
+  /** Last rendered pixel positions (filled by `update`), for the change
+   *  detection above. */
+  private prevPos = new Map<string, [number, number]>();
 
   /**
    * The position to render for `r` at `nowMs`.

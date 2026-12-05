@@ -16,6 +16,7 @@
 // params and never opens this).
 
 import { COLORS, saveIdentity } from "./boot";
+import { openAboutModal } from "./about";
 import {
   BODY_LAYER,
   BOTTOM_COUNT,
@@ -115,6 +116,15 @@ export function openProfileLayer(
           const doneBtn = document.createElement("button");
           doneBtn.className = "profile-done";
           doneBtn.textContent = opts.confirmLabel;
+          // Footer link: the About modal (version, license, BOM, repo —
+          // ui/about.ts) opens on top of the layer (setup mode cannot be
+          // dismissed — the join is awaiting it) and its own Escape or
+          // backdrop reveals the profile again.
+          const about = document.createElement("button");
+          about.type = "button";
+          about.className = "about-link";
+          about.textContent = "About";
+          about.addEventListener("click", () => openAboutModal(document.body));
 
           nameInput.addEventListener("input", () => {
             name = nameInput.value;
@@ -214,8 +224,11 @@ export function openProfileLayer(
             layer.remove();
           }
 
-          /** Edit mode only: Escape discards the draft. */
+          /** Edit mode only: Escape discards the draft. Ignored while
+           *  another full-page layer (the About modal) is stacked above
+           *  this one — that Escape closes the top layer instead. */
           function onKey(e: KeyboardEvent): void {
+            if (document.querySelectorAll(".identity-layer").length > 1) return;
             if (e.key === "Escape") {
               close();
               resolve(null);
@@ -269,6 +282,7 @@ export function openProfileLayer(
             label("Bottom"),
             pickers[BOTTOM_PICKER]!,
             doneBtn,
+            about,
           );
           layer.appendChild(card);
           root.appendChild(layer);

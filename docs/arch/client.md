@@ -23,6 +23,15 @@ Tilesets are rendered as sprites: the client loads each tileset sheet from
 honoring horizontal/vertical tile flips. Collision layers shape walkability,
 not the picture. Tiled **group layers** are flattened in draw order.
 
+The tile layer is baked into one texture at 2× (single draw call, no
+sub-pixel seams between tiles, and the bake keeps the map crisp at high
+zoom: nearest filtering at zoom ≥ 1, linear below). Rendering is
+**on-demand** (battery): the Pixi ticker is stopped, and the rAF game loop
+renders only when the scene actually changed — local walking, remote-avatar
+interpolation/extrapolation, camera movement, zoom easing, bubble/zone
+rebuilds, or roster/status/in-call badge updates. An idle room costs no
+GPU redraws.
+
 ## Movement
 
 - Local movement (WASD/arrows) with client-side prediction; sends at 15 Hz
@@ -42,8 +51,9 @@ not the picture. Tiled **group layers** are flattened in draw order.
   plain circle renders until the sheets load, or if they fail.
 - **Click-to-walk**: a click routes the avatar along the shortest walkable
   path (BFS over the collision grid); keyboard input cancels.
-- **Zoom**: scroll-wheel scaling of the map canvas, camera keeping the local
-  avatar centered.
+- **Zoom**: scroll-wheel scaling of the map canvas (0.5–3×), eased
+  exponentially toward the wheel's target so zooming is smooth instead of
+  stepped (`world/zoom.ts`); the camera keeps the local avatar centered.
 
 ## Layout and zone visuals
 
@@ -51,6 +61,15 @@ not the picture. Tiled **group layers** are flattened in draw order.
   a call theater overlapping the map while in a video call — remote streams
   stack in a column, screen sharing adds a tile, clicking a stream focuses it.
   The canvas resizes with the sidebar (`ResizeObserver`), not beneath it.
+- An **About** modal (version, license, BOM, repo — `ui/about.ts`) using
+  the profile's full-page layer pattern, opened from an "About" link in
+  the profile layer's footer: app version (build-time
+  `__CAMPFIRE_VERSION__` from `client/package.json`), license (AGPL-3.0 +
+  Commons Clause), the third-party components shipped in the bundle (BOM,
+  `ui/about-bom.ts` — keep in sync with `package.json`) and a link to the
+  source repo. It stacks on top of the profile layer (which stays open —
+  in setup mode the join is awaiting it) and closes on Escape or backdrop
+  click; the profile layer's own Escape is ignored while it is covered.
 - Live call zones drawn as translucent green rectangles, proximity bubbles as
   a translucent one-tile circle, silent zones tinted gray; 🔇 do-not-disturb
   badge on avatars inside a `silentZone` (mirrored in the presence list);

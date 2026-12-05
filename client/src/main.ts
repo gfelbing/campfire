@@ -155,6 +155,7 @@ async function main(): Promise<void> {
     world.local.setName(identity.name);
     world.local.setColor(parseColor(identity.color) ?? 0xffffff);
     world.local.setLook(identity.look);
+    world.markDirty(); // sprite rebuilds; the ticker is off
   }
   // Click-to-walk (README roadmap "Map enhancements"): a click on the canvas
   // pathfinds to the clicked tile (unreachable → ignored).
@@ -230,6 +231,7 @@ async function main(): Promise<void> {
     }
     world.local.setInCall(inCall.has(myId));
     presence.setInCall(inCall);
+    world.markDirty(); // the headphone badges are map sprites
   };
 
   const conn = new Connection(opts.room, identity.name, identity.color, identity.look, loadStatus(), {
@@ -257,6 +259,7 @@ async function main(): Promise<void> {
       // Presence dots on the map: every rostered avatar (ours included).
       for (const u of h.users) world.manager.setStatus(u.id, u.status ?? "online");
       if (me) world.local.setStatus(me.status ?? "online");
+      world.markDirty(); // roster sprites + local look/dir/status
       refreshUsersHook();
       sidebar.setUserCount(roster.size);
       manager.setSelfId(h.you);
@@ -282,6 +285,7 @@ async function main(): Promise<void> {
       roster.set(u.id, u);
       sidebar.setUserCount(roster.size);
       presence.addUser(u);
+      world.markDirty(); // a new avatar sprite appeared
       refreshUsersHook();
     },
     onLeft: (id) => {
@@ -289,6 +293,7 @@ async function main(): Promise<void> {
       roster.delete(id);
       sidebar.setUserCount(roster.size);
       presence.removeUser(id);
+      world.markDirty(); // the avatar sprite was destroyed
       refreshUsersHook();
     },
     onChat: (c: ChatMsg) => {
@@ -303,6 +308,7 @@ async function main(): Promise<void> {
       presence.setStatus(id, s);
       world.manager.setStatus(id, s);
       if (id === myId) world.local.setStatus(s);
+      world.markDirty(); // the status dot is a map sprite
     },
     onMovement: (batch: MovementBatch) => {
       world.manager.movement(batch.m);
@@ -475,6 +481,7 @@ async function main(): Promise<void> {
       // map avatar here.
       if (myId) presence.setStatus(myId, s);
       world.local.setStatus(s);
+      world.markDirty(); // our own status dot
     },
     onToggleMute: () => manager.toggleMute(),
     onToggleCamera: () => manager.toggleCamera(),
@@ -598,9 +605,24 @@ async function main(): Promise<void> {
     world.local.setPos(x * ts, y * ts);
     world.local.setDir(dir);
     world.local.setMoving(moving, now);
-    world.manager.update(now, ts);
+    const remotesChanged = world.manager.update(now, ts);
     refreshUsersHook();
-    followCamera(world, x, y);
+    const cameraMoved = followCamera(world, x, y);
+    // On-demand rendering (client feedback: constant redraws eat battery):
+    // the Pixi ticker is off; this is the only place per-frame pixel
+    // changes are detected. Any of: we walk (bob + walk cycle animate), we
+    // just stopped (the bob settles to 0 — one last frame), a remote
+    // avatar moved/animates, the camera followed, or the zoom is easing.
+    const zooming = world.updateZoom(dt * 1000);
+    if (
+      moving ||
+      wasMovingPrev ||
+      remotesChanged ||
+      cameraMoved ||
+      zooming
+    ) {
+      world.markDirty();
+    }
 
     // The call area: every live zone call highlights its rectangle; the
     // proximity bubble is a one-tile circle at the centroid of our call's
@@ -632,9 +654,10 @@ async function main(): Promise<void> {
           }
         }
       }
-      drawBubble(world, rects, pts);
+      // A rebuilt bubble is a pixel change → dirty the scene.
+      if (drawBubble(world, rects, pts)) world.markDirty();
     } else {
-      drawBubble(world, [], []);
+      if (drawBubble(world, [], [])) world.markDirty();
     }
 
     // The stop is edge-triggered: behind the 2 Hz idle gate the final
@@ -667,6 +690,10 @@ async function main(): Promise<void> {
         if (restore !== null && header.status() === "dnd") header.setStatus(restore);
       }
     }
+
+    // Paint whatever the frame above (and the event callbacks that ran
+    // since the last paint) changed; idle frames are free.
+    world.renderIfDirty();
   };
 
   conn.start();

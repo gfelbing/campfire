@@ -17,6 +17,7 @@ import usersRaw from "pixelarticons/svg/users.svg?raw";
 import messageTextRaw from "pixelarticons/svg/message-text.svg?raw";
 import messageReplyRaw from "pixelarticons/svg/message-reply.svg?raw";
 import menuRaw from "pixelarticons/svg/menu.svg?raw";
+import fireRaw from "pixelarticons/svg/fire.svg?raw";
 
 export type IconName =
   | "mic"
@@ -28,7 +29,8 @@ export type IconName =
   | "users"
   | "message-text"
   | "message-reply"
-  | "menu";
+  | "menu"
+  | "fire";
 
 const RAW: Record<IconName, string> = {
   mic: micRaw,
@@ -41,6 +43,7 @@ const RAW: Record<IconName, string> = {
   "message-text": messageTextRaw,
   "message-reply": messageReplyRaw,
   menu: menuRaw,
+  fire: fireRaw,
 };
 
 /** The icon as a fresh `<svg>` element (DOM buttons and badges). */

@@ -523,6 +523,130 @@ body {
   right: 0;
 }
 
+/* About link in the profile layer footer (ui/about.ts): opens the About
+   modal on top of the layer. A plain text button, muted until hover. */
+.about-link {
+  justify-self: start;
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 0.78rem;
+  color: var(--muted);
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.about-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+/* About modal (ui/about.ts): version, license, components (BOM) and the
+   source repo. Reuses the profile's full-page backdrop (.identity-layer);
+   the card itself is narrower than the profile's and scrolls when the
+   viewport is short. */
+.about-card {
+  width: min(440px, 90vw);
+  max-width: calc(100vw - 2rem);
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 1.1rem;
+}
+
+.about-inner {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.about-head {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-weight: 600;
+}
+
+.about-flame {
+  color: var(--accent);
+  display: inline-flex;
+}
+
+.about-version {
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 0.85rem;
+}
+
+.about-blurb {
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.35;
+}
+
+.about-label {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  margin-top: 0.25rem;
+}
+
+.about-body {
+  color: var(--text);
+  font-size: 0.8rem;
+  line-height: 1.35;
+}
+
+.about-bom-list {
+  display: grid;
+  gap: 0.3rem;
+}
+
+/* One BOM row: name + license on a line, a muted note wrapping under it. */
+.about-bom {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 0.05rem 0.5rem;
+  align-items: baseline;
+  font-size: 0.8rem;
+}
+
+.about-bom-name,
+.about-bom-name a {
+  color: var(--text);
+}
+
+.about-bom-lic {
+  color: var(--muted);
+  font-size: 0.72rem;
+  white-space: nowrap;
+}
+
+.about-bom-note {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.3;
+}
+
+.about-bom-name a,
+a.about-repo {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.about-bom-name a:hover,
+a.about-repo:hover {
+  text-decoration: underline;
+}
+
+.about-repo {
+  font-size: 0.8rem;
+}
+
 .status-menu .profile-status {
   display: flex;
   align-items: center;
@@ -554,6 +678,7 @@ body {
 }
 
 .profile-done {
+
   font: inherit;
   font-size: 0.85rem;
   font-weight: 600;

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { defineConfig } from "vite";
 
 // The client is embedded into the server binary (docs/arch/overview.md): base "/" so all
@@ -7,11 +8,18 @@ import { defineConfig } from "vite";
 // (`window.__campfire_users`, `__campfire_moq*`, polled by tools/e2e) in
 // the bundle; a default build strips them at build time (C14).
 const debug = process.env.CAMPFIRE_DEBUG === "1";
+// The app version, shown in the About menu (ui/about.ts). package.json is
+// the client's copy of the release version (the release skill bumps all of
+// them together).
+const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as {
+  version: string;
+};
 
 export default defineConfig({
   base: "/",
   define: {
     __CAMPFIRE_DEBUG__: JSON.stringify(debug),
+    __CAMPFIRE_VERSION__: JSON.stringify(pkg.version),
   },
   build: {
     outDir: "dist",
