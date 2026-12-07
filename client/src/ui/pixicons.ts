@@ -18,6 +18,9 @@ import messageTextRaw from "pixelarticons/svg/message-text.svg?raw";
 import messageReplyRaw from "pixelarticons/svg/message-reply.svg?raw";
 import menuRaw from "pixelarticons/svg/menu.svg?raw";
 import fireRaw from "pixelarticons/svg/fire.svg?raw";
+import lockRaw from "pixelarticons/svg/lock.svg?raw";
+import unlockRaw from "pixelarticons/svg/unlock.svg?raw";
+import refreshRaw from "pixelarticons/svg/refresh.svg?raw";
 
 export type IconName =
   | "mic"
@@ -30,7 +33,10 @@ export type IconName =
   | "message-text"
   | "message-reply"
   | "menu"
-  | "fire";
+  | "fire"
+  | "lock"
+  | "unlock"
+  | "refresh";
 
 const RAW: Record<IconName, string> = {
   mic: micRaw,
@@ -44,6 +50,9 @@ const RAW: Record<IconName, string> = {
   "message-reply": messageReplyRaw,
   menu: menuRaw,
   fire: fireRaw,
+  lock: lockRaw,
+  unlock: unlockRaw,
+  refresh: refreshRaw,
 };
 
 /** The icon as a fresh `<svg>` element (DOM buttons and badges). */

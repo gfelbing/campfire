@@ -117,6 +117,22 @@ async fn read_events(res: &mut RespStream, n: usize) -> Vec<String> {
     events
 }
 
+/// Read the next event of type `want`, skipping `call_start` roster
+/// broadcasts: the two idle users proximity-bubble on a tick, and the
+/// roster is presence noise to this test (huddle.rs skips it the same
+/// way).
+async fn read_event(res: &mut RespStream, want: &str) -> serde_json::Value {
+    loop {
+        let events = read_events(res, 1).await;
+        let v: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+        if v["t"] == "call_start" {
+            continue;
+        }
+        assert_eq!(v["t"], want, "unexpected event");
+        break v;
+    }
+}
+
 #[tokio::test]
 async fn sse_fallback_join_and_chat_roundtrip() {
     campfire_server::api::mark_start();
@@ -137,9 +153,7 @@ async fn sse_fallback_join_and_chat_roundtrip() {
     // 2. A opens the SSE downlink and receives its hello.
     let (status, mut sse) = get_sse(&mut send_req, &token_a).await;
     assert_eq!(status, 200, "sse should be 200");
-    let events = read_events(&mut sse, 1).await;
-    let hello: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
-    assert_eq!(hello["t"], "hello");
+    let hello = read_event(&mut sse, "hello").await;
     assert_eq!(hello["room"], "office");
     let you_a = hello["you"].as_str().unwrap().to_owned();
     // The join token is a per-session secret, not the room-public user id (S1).
@@ -158,17 +172,13 @@ async fn sse_fallback_join_and_chat_roundtrip() {
     let token_b = vb["token"].as_str().unwrap().to_owned();
     assert_ne!(token_b, token_a);
 
-    let events = read_events(&mut sse, 1).await;
-    let joined: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
-    assert_eq!(joined["t"], "joined");
+    let joined = read_event(&mut sse, "joined").await;
     assert_eq!(joined["user"]["name"], "bob");
 
     // 4. B opens its own downlink and receives its hello (2 users now).
     let (status, mut sse_b) = get_sse(&mut send_req, &token_b).await;
     assert_eq!(status, 200);
-    let events = read_events(&mut sse_b, 1).await;
-    let hello_b: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
-    assert_eq!(hello_b["t"], "hello");
+    let hello_b = read_event(&mut sse_b, "hello").await;
     let you_b = hello_b["you"].as_str().unwrap().to_owned();
     assert!(you_b.starts_with("u_"), "user id: {you_b}");
     assert_ne!(you_b, token_b);
@@ -182,15 +192,11 @@ async fn sse_fallback_join_and_chat_roundtrip() {
     .await;
     assert_eq!(status, 200, "chat body: {body}");
 
-    let events = read_events(&mut sse, 1).await;
-    let chat: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
-    assert_eq!(chat["t"], "chat");
+    let chat = read_event(&mut sse, "chat").await;
     assert_eq!(chat["from"], you_b);
     assert_eq!(chat["text"], "hi all");
 
-    let events = read_events(&mut sse_b, 1).await;
-    let echo: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
-    assert_eq!(echo["t"], "chat");
+    let echo = read_event(&mut sse_b, "chat").await;
     assert_eq!(echo["text"], "hi all");
 
     // 6. Unknown token → 404; the room-public user id as a token → 400 (S1:

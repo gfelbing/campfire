@@ -387,8 +387,9 @@ impl World {
             member.seq = 0;
             member.dirty = true;
             // A mid-call reconnect keeps call membership, so the user gets
-            // a fresh media ticket for it (docs/arch/moq-sfu.md).
-            let (call, ticket) = match room_entry
+            // a fresh media ticket for it (docs/arch/moq-sfu.md) — and the
+            // call's lock state, as catch-up for `call_lock`.
+            let (call, ticket, call_locked) = match room_entry
                 .calls
                 .iter()
                 .find(|c| c.participants.contains_key(&id))
@@ -396,15 +397,18 @@ impl World {
                 Some(c) => (
                     c.participant_list(),
                     Some(self.tickets.mint(&id, room, c.id)),
+                    c.locked,
                 ),
-                None => (Vec::new(), None),
+                None => (Vec::new(), None, false),
             };
             let joined = Joined {
                 call,
+                call_locked,
                 you: id.clone(),
                 token: member.token.clone(),
                 users: user_snapshot(room_entry, Some(map)),
                 ticket,
+                catchup: call_catchup(&room_entry.calls),
             };
             return Ok(joined);
         }
@@ -464,10 +468,12 @@ impl World {
                 // The leaver's call ended with the leave (docs/arch/protocol.md); a
                 // restored user re-enters calls through the bubble engine.
                 call: Vec::new(),
+                call_locked: false,
                 you: id.clone(),
                 token: token_out,
                 users: user_snapshot(room_entry, Some(map)),
                 ticket: None,
+                catchup: call_catchup(&room_entry.calls),
             };
             for (uid, m) in &room_entry.users {
                 if uid != &id {
@@ -475,22 +481,6 @@ impl World {
                         user: brief.clone(),
                     });
                 }
-            }
-            // Call catch-up (same as the fresh path): bystander roster for
-            // the badges, no media ticket.
-            for call in &room_entry.calls {
-                if call.participants.is_empty() {
-                    continue;
-                }
-                let Some(m) = room_entry.users.get(&id) else {
-                    break;
-                };
-                let _ = m.tx.try_send(ServerMsg::CallStart {
-                    room: room.to_owned(),
-                    participants: call.participant_list(),
-                    zone: call.zone.clone(),
-                    ticket: None,
-                });
             }
             return Ok(joined);
         }
@@ -541,7 +531,9 @@ impl World {
                 .unwrap_or_default(),
             // A fresh joiner is never a call participant; a ticket is minted
             // only when they are pulled into a bubble (docs/arch/moq-sfu.md).
+            call_locked: false,
             ticket: None,
+            catchup: call_catchup(&room_entry.calls),
         };
 
         let brief = UserBrief {
@@ -581,25 +573,10 @@ impl World {
                 });
             }
         }
-        // Catch-up (docs/arch/protocol.md): for every running call, the new room
-        // member gets its current roster so their avatars' headphone badge
-        // is correct from the start.
-        for call in &room_entry.calls {
-            if call.participants.is_empty() {
-                continue;
-            }
-            let Some(m) = room_entry.users.get(&id) else {
-                break;
-            };
-            let _ = m.tx.try_send(ServerMsg::CallStart {
-                room: room.to_owned(),
-                participants: call.participant_list(),
-                zone: call.zone.clone(),
-                // A fresh room joiner is a bystander to the running call:
-                // roster for the badge, no media ticket.
-                ticket: None,
-            });
-        }
+        // The running calls' catch-up rosters ride in `Joined` (sent as
+        // `call_start`s after the `hello` by the transports — the client's
+        // hello handler resets its call state, so an earlier `call_start`
+        // would be wiped; docs/arch/protocol.md).
         Ok(joined)
     }
 
@@ -924,6 +901,34 @@ impl World {
         let entry = rooms.get_mut(room).ok_or(ErrorCode::CallNotAllowed)?;
         let member = entry.users.get_mut(id).ok_or(ErrorCode::CallNotAllowed)?;
         member.bubble_off = off;
+        Ok(())
+    }
+
+    /// The sender locked (or unlocked) their call: while locked, the
+    /// bubble engine stops drawing new joiners into it (existing members
+    /// and leavers are unaffected; a fresh call starts unlocked). Any
+    /// participant may toggle it. Broadcast room-wide (sender included:
+    /// the sender's call manager ignores its own echo — it already updated
+    /// optimistically — but the map rendering needs it, and bystanders
+    /// need it to show the locked bubble red); the state also rides in
+    /// `call_start` and `hello` as catch-up.
+    pub fn call_lock(&self, room: &str, from: &str, on: bool) -> Result<(), ErrorCode> {
+        let mut rooms = self.rooms.lock().unwrap();
+        let Some(entry) = rooms.get_mut(room) else {
+            return Err(ErrorCode::CallNotAllowed);
+        };
+        entry
+            .calls
+            .iter_mut()
+            .find(|c| c.participants.contains_key(from))
+            .ok_or(ErrorCode::CallNotAllowed)?
+            .locked = on;
+        for m in entry.users.values() {
+            let _ = m.tx.try_send(ServerMsg::CallLock {
+                from: from.to_owned(),
+                on,
+            });
+        }
         Ok(())
     }
 
@@ -1385,7 +1390,10 @@ fn create_proximity_call(
     let open_calls: Vec<OpenCall<'_>> = entry
         .calls
         .iter()
-        .filter(|c| c.participants.len() < world.call_cap)
+        // A locked call takes no joiners either (docs/arch/protocol.md
+        // `call_lock`): a pair standing in its area forms their own bubble,
+        // the same way an over-cap call is bypassed.
+        .filter(|c| c.participants.len() < world.call_cap && !c.locked)
         .map(|c| OpenCall {
             center: center_of_call(entry, c),
             rect: zone_rect(map, &c.zone),
@@ -1443,8 +1451,9 @@ fn bubble_joins(world: &World, room: &str, entry: &mut Room, map: Option<&campfi
         let call = &entry.calls[ci];
         // A call at the participant cap takes no more joiners;
         // over-cap bystanders are re-admitted when a slot frees
-        // (docs/ops/README.md).
-        if call.participants.len() >= world.call_cap {
+        // (docs/ops/README.md). A locked call takes no joiners at all
+        // (docs/arch/protocol.md `call_lock`).
+        if call.participants.len() >= world.call_cap || call.locked {
             continue;
         }
         let rect = zone_rect(map, &call.zone);
@@ -1517,6 +1526,21 @@ fn center_of_call(entry: &Room, call: &call::Call) -> (f32, f32) {
     center
 }
 
+/// The running calls' catch-up rosters for a room joiner (bystander
+/// `call_start`s without media tickets); see [`CallCatchup`] for why they
+/// ride in [`Joined`] instead of being sent here.
+fn call_catchup(calls: &[call::Call]) -> Vec<CallCatchup> {
+    calls
+        .iter()
+        .filter(|c| !c.participants.is_empty())
+        .map(|c| CallCatchup {
+            participants: c.participant_list(),
+            zone: c.zone.clone(),
+            locked: c.locked,
+        })
+        .collect()
+}
+
 /// Broadcast the bubble's roster to the whole room: `CallStart` powers the
 /// headphone badge on everyone, and `ticket` mints a media ticket for each
 /// participant (docs/arch/moq-sfu.md) — bystanders get the roster but no
@@ -1524,6 +1548,7 @@ fn center_of_call(entry: &Room, call: &call::Call) -> (f32, f32) {
 fn broadcast_call_start(world: &World, room: &str, entry: &Room, call: &call::Call) {
     let participants = call.participant_list();
     let zone = call.zone.clone();
+    let locked = call.locked;
     for (uid, m) in &entry.users {
         let ticket = call
             .participants
@@ -1534,6 +1559,7 @@ fn broadcast_call_start(world: &World, room: &str, entry: &Room, call: &call::Ca
             participants: participants.clone(),
             zone: zone.clone(),
             ticket,
+            locked,
         });
     }
 }
@@ -1638,6 +1664,18 @@ fn encode_batches(entries: &[MovementEntry]) -> Vec<Vec<u8>> {
     out
 }
 
+/// A running call's catch-up roster for a room joiner (a bystander
+/// `call_start`: the current participants, no media ticket, current lock
+/// state). The transports send these as `call_start` messages *after* the
+/// `hello`: the client's hello handler resets its call state, so an earlier
+/// `call_start` would be wiped (docs/arch/protocol.md).
+#[derive(Debug, PartialEq)]
+pub struct CallCatchup {
+    pub participants: Vec<UserBrief>,
+    pub zone: Option<String>,
+    pub locked: bool,
+}
+
 /// Result of a successful join.
 #[derive(Debug, PartialEq)]
 pub struct Joined {
@@ -1649,10 +1687,17 @@ pub struct Joined {
     pub users: Vec<UserState>,
     /// The room's current call participants (empty when no call is running).
     pub call: Vec<UserBrief>,
+    /// The joiner's call is locked against new joiners (reconnect catch-up
+    /// for `call_lock`); `false` when they are not in a call.
+    pub call_locked: bool,
     /// The joiner's media ticket when they are in an active call
     /// (reconnect catch-up; docs/arch/moq-sfu.md). `None` for fresh joiners
     /// and for users outside any call.
     pub ticket: Option<String>,
+    /// The room's running calls as catch-up rosters (every call, the
+    /// joiner's own included — the client treats the re-broadcast as a
+    /// re-sync). Sent after the `hello` by the transports.
+    pub catchup: Vec<CallCatchup>,
 }
 
 /// One active room, as reported by `GET /api/v1/rooms`.
@@ -1851,6 +1896,116 @@ mod tests {
             !roster.iter().any(|pb| pb.id == c.id),
             "c is not in the bubble"
         );
+    }
+
+    #[test]
+    fn locked_bubble_rejects_new_joiners() {
+        let world = World::new(test_maps());
+        let mut a = join_user(&world, "office", "alice");
+        let mut b = join_user(&world, "office", "bob");
+        let mut c = join_user(&world, "office", "carol");
+        place(&world, "office", &a.id, 10.5, 10.5);
+        place(&world, "office", &b.id, 10.7, 10.5);
+        place(&world, "office", &c.id, 30.5, 30.5);
+        world.tick();
+        expect_start(&mut a);
+        // The bystander gets the formation roster as catch-up, without
+        // joining (consumed here so the lock drain below stays clean).
+        let bystander = expect_start(&mut c);
+        assert_eq!(bystander.len(), 2, "formation roster, c not in it");
+        // a locks the bubble: the whole room hears it, sender included —
+        // the sender's call manager ignores its own echo (it already
+        // updated optimistically), but the map rendering and the
+        // bystanders (red locked bubble) need it.
+        world.call_lock("office", &a.id, true).unwrap();
+        let a_id = a.id.clone();
+        for mut u in [&mut a, &mut b, &mut c] {
+            'drain: for _ in 0..10 {
+                match u.rx.try_recv().unwrap() {
+                    ServerMsg::CallLock { from, on } => {
+                        assert_eq!(from, a_id);
+                        assert!(on);
+                        break 'drain;
+                    }
+                    _ => continue, // stale broadcasts (the room's `joined`s)
+                }
+            }
+        }
+        // A non-participant cannot touch the lock.
+        assert_eq!(
+            world.call_lock("office", &c.id, false),
+            Err(ErrorCode::CallNotAllowed)
+        );
+        // c walks into the locked bubble: many ticks, never pulled in.
+        place(&world, "office", &c.id, 10.6, 10.7);
+        for _ in 0..10 {
+            world.tick();
+        }
+        {
+            let rooms = world.rooms.lock().unwrap();
+            let entry = rooms.get("office").unwrap();
+            assert_eq!(entry.calls.len(), 1, "one bubble");
+            assert!(entry.calls[0].locked, "the call is still locked");
+            assert!(
+                !entry.calls[0].participants.contains_key(&c.id),
+                "c stays out while locked"
+            );
+        }
+        // Unlock: c is pulled in on the next tick.
+        world.call_lock("office", &a.id, false).unwrap();
+        world.tick();
+        let roster = expect_start(&mut c);
+        assert!(
+            roster.iter().any(|pb| pb.id == c.id),
+            "c joins after unlock"
+        );
+    }
+
+    #[test]
+    fn pair_inside_a_locked_bubble_forms_their_own() {
+        // A locked call takes no joiners, so a pair standing in its area
+        // forms their own bubble (the same bypass as an over-cap call) —
+        // they must not stall, waiting for seats the lock never frees.
+        let world = World::new(test_maps());
+        let mut a = join_user(&world, "office", "alice");
+        let b = join_user(&world, "office", "bob");
+        let e = join_user(&world, "office", "eve");
+        let f = join_user(&world, "office", "frank");
+        place(&world, "office", &a.id, 10.5, 10.5);
+        place(&world, "office", &b.id, 10.7, 10.5);
+        place(&world, "office", &e.id, 20.5, 20.5);
+        place(&world, "office", &f.id, 40.5, 40.5);
+        world.tick();
+        expect_start(&mut a);
+        world.call_lock("office", &a.id, true).unwrap();
+        // The pair walks into the locked bubble's area (within one tile of
+        // its centroid, 0.2 tiles apart).
+        place(&world, "office", &e.id, 11.0, 10.9);
+        place(&world, "office", &f.id, 11.2, 10.9);
+        world.tick();
+        let rooms = world.rooms.lock().unwrap();
+        let entry = rooms.get("office").unwrap();
+        assert_eq!(entry.calls.len(), 2, "the pair gets their own bubble");
+        let locked_call = entry
+            .calls
+            .iter()
+            .find(|c| c.participants.contains_key(&a.id))
+            .unwrap();
+        assert_eq!(
+            locked_call.participants.len(),
+            2,
+            "the lock holds its roster"
+        );
+        let pair_call = entry
+            .calls
+            .iter()
+            .find(|c| c.participants.contains_key(&e.id))
+            .unwrap();
+        assert!(
+            pair_call.participants.contains_key(&f.id),
+            "both of the pair are in the new bubble"
+        );
+        assert!(!pair_call.locked, "the new bubble starts unlocked");
     }
 
     #[test]

@@ -218,6 +218,14 @@ pub enum ClientMsg {
     CallScreen {
         on: bool,
     },
+    /// Lock (or unlock) the sender's call: while locked, the bubble
+    /// engine no longer draws new joiners into it (existing members and
+    /// leavers are unaffected). Any participant may toggle it. Broadcast
+    /// to every other call participant; also rides in `call_start` and
+    /// `hello` as catch-up state.
+    CallLock {
+        on: bool,
+    },
     /// Leave the current call (1:1 or huddle).
     CallLeave,
     /// Request a fresh media ticket (docs/arch/moq-sfu.md): the sender's
@@ -254,6 +262,17 @@ pub enum ServerMsg {
         /// (reconnect catch-up; docs/arch/moq-sfu.md). Present only then.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ticket: Option<String>,
+        /// The user's call is locked against new joiners (reconnect catch-up
+        /// for `call_lock`). Only sent when true.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        call_locked: bool,
+        /// The version of the client bundle this server serves (the
+        /// `version` file the client build writes into `client/dist`,
+        /// docs/arch/protocol.md): an outdated page compares it with its
+        /// own build version and offers a refresh. Absent when the server
+        /// has no version file (very old builds, incomplete dev dist).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_version: Option<String>,
     },
     Joined {
         user: UserBrief,
@@ -297,6 +316,10 @@ pub enum ServerMsg {
         /// participants.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ticket: Option<String>,
+        /// The call is locked against new joiners (docs/arch/protocol.md
+        /// `call_lock`). Only sent when true.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        locked: bool,
     },
     /// A participant left an ongoing call. `zone` marks the call (only
     /// sent when it is a zone call).
@@ -322,6 +345,13 @@ pub enum ServerMsg {
     /// `id` started/stopped screen sharing.
     CallScreen {
         id: String,
+        on: bool,
+    },
+    /// `id` locked/unlocked the call they are in (docs/arch/protocol.md
+    /// `call_lock`). Broadcast to the call's other participants; not sent
+    /// to the sender (their UI already updated itself).
+    CallLock {
+        from: String,
         on: bool,
     },
     /// The user stepped onto an `exitUrl` zone: the server resolved the URL
@@ -443,8 +473,22 @@ mod tests {
             // A minted media ticket (docs/arch/moq-sfu.md): 32 random bytes,
             // hex-encoded.
             ticket: Some("9f3ab1c2de4708ab".repeat(4)),
+            call_locked: false,
+            client_version: None,
         };
-        assert_eq!(from_line::<ServerMsg>(&to_line(&msg)).unwrap(), msg);
+        let line = to_line(&msg);
+        // Absent when None: old clients ignore the field anyway, and the
+        // omission keeps the hello compact on the common path.
+        assert!(!line.contains("client_version"));
+        assert_eq!(from_line::<ServerMsg>(&line).unwrap(), msg);
+        // Present when known: round-trips.
+        let with_version = r#"{"t":"hello","you":"u_1","room":"r","token":"t","users":[],"call":[],"client_version":"0.0.34"}"#;
+        let msg: ServerMsg = from_line(with_version).unwrap();
+        if let ServerMsg::Hello { client_version, .. } = msg {
+            assert_eq!(client_version.as_deref(), Some("0.0.34"));
+        } else {
+            panic!("expected hello");
+        }
     }
 
     #[test]

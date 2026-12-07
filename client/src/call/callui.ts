@@ -16,11 +16,20 @@ import { SpeakingPulse } from "./speaking";
 
 export interface CallUiActions {
   onHangup(): void;
+  /** Lock/unlock the call against new joiners (docs/arch/protocol.md
+   *  `call_lock`); any participant may toggle it. */
+  onToggleLock(): void;
 }
 
 export interface CallUI {
   setPhase(phase: CallPhase): void;
   setLocalStream(stream: MediaStream | null): void;
+  /** Our screen share for the LOCAL preview tile (the raw capture, local
+   *  only — the published rendition is the uplink's own encoding). */
+  setLocalScreenStream(stream: MediaStream | null): void;
+  /** The call's lock state changed (we or a peer toggled it): while
+   *  locked, the server stops pulling new joiners into the bubble. */
+  setLocked(on: boolean): void;
   /** Our raw-mic level (0-255 average, 10 Hz). */
   setLocalLevel(level: number): void;
   /** Our camera toggled: the local PiP hides while off (a frozen last
@@ -143,9 +152,14 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
       <div class="theater-header">
         <span class="theater-name"></span>
         <span class="theater-state">connecting…</span>
+        <button class="call-btn call-lock hidden" title="lock the call against new joiners"></button>
         <button class="call-btn call-hangup" title="leave the call"></button>
       </div>
       <div class="theater-tiles">
+        <div class="theater-tile local local-screen hidden">
+          <video class="theater-pip" autoplay playsinline muted></video>
+          <div class="theater-tile-info"><span class="tile-name">you · screen</span></div>
+        </div>
         <div class="theater-tile local"><video class="theater-pip" autoplay playsinline muted></video>
           <div class="theater-tile-info"><span class="tile-name">you</span></div></div>
       </div>
@@ -160,20 +174,36 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
   const theaterName = root.querySelector<HTMLElement>(".theater-name")!;
   const theaterState = root.querySelector<HTMLElement>(".theater-state")!;
   const tilesEl = root.querySelector<HTMLElement>(".theater-tiles")!;
-  const localTile = root.querySelector<HTMLElement>(".theater-tile.local")!;
-  const pip = root.querySelector<HTMLVideoElement>(".theater-pip")!;
+  const localTile = root.querySelector<HTMLElement>(".theater-tile.local:not(.local-screen)")!;
+  const pip = localTile.querySelector<HTMLVideoElement>(".theater-pip")!;
+  // Local screen preview (local only, above the camera PiP; hidden until a
+  // share is active). Not a Tile: it has no downlink state, and it is not
+  // focusable (the focus overlay exists for remote stream canvases).
+  const localScreenTile = root.querySelector<HTMLElement>(".theater-tile.local-screen")!;
+  const localScreenPip = localScreenTile.querySelector<HTMLVideoElement>(".theater-pip")!;
 
   // Local and remote levels share the same hysteresis; sampling itself
   // lives in the manager's existing mic graph, not a UI AudioContext.
   const selfSpeaking = new SpeakingPulse();
   const focus = root.querySelector<HTMLElement>(".theater-focus")!;
   const focusSlot = root.querySelector<HTMLElement>(".theater-focus-slot")!;
+  const lockBtn = root.querySelector<HTMLButtonElement>(".call-lock")!;
 
   root.querySelector<HTMLButtonElement>(".call-hangup")!.replaceChildren(
     iconNode("hangup", 16),
   );
   root.querySelector<HTMLButtonElement>(".call-hangup")!.addEventListener("click", () => {
     actions.onHangup();
+  });
+  // The lock button (docs/arch/protocol.md `call_lock`): hidden until in a
+  // call (setPhase reveals it), the icon shows the CURRENT state — locked
+  // shows the padlock, unlocked shows the open one. A fresh call starts
+  // unlocked, and setLocked only fires on *changes*, so seed the initial
+  // icon here (a locked catch-up overwrites it on entry).
+  lockBtn.replaceChildren(iconNode("unlock", 16));
+  lockBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    actions.onToggleLock();
   });
 
   // --- tiles: one per stream slot, created/updated in place ---------------
@@ -345,6 +375,7 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
   return {
     setPhase(phase) {
       root.classList.toggle("hidden", phase.p !== "in-call" && phase.p !== "joining");
+      lockBtn.classList.toggle("hidden", phase.p !== "in-call");
       if (phase.p === "joining") {
         theaterName.textContent = "Joining call…";
         theaterState.textContent = "connecting…";
@@ -362,6 +393,17 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
         selfSpeaking.reset();
         pip.classList.remove("speaking");
       }
+    },
+    setLocalScreenStream(stream) {
+      localScreenPip.srcObject = stream;
+      localScreenTile.classList.toggle("hidden", !stream);
+    },
+    setLocked(on) {
+      lockBtn.replaceChildren(iconNode(on ? "lock" : "unlock", 16));
+      lockBtn.classList.toggle("on", on);
+      lockBtn.title = on
+        ? "call locked — new joiners are held out (click to unlock)"
+        : "lock the call against new joiners";
     },
     setLocalLevel(level) {
       pip.classList.toggle("speaking", selfSpeaking.update(level, performance.now()));

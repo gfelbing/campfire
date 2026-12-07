@@ -15,15 +15,24 @@ JSON lines (join/leave, chat, typing, call state, keepalive, errors);
              // hair rows tinted with the color); absent = derived from the name
 {"t":"leave"} {"t":"chat","text":"hi"} {"t":"typing","on":true}
 {"t":"bubble","off":true}                    // opt out of calls
+{"t":"call_lock","on":true}                    // lock/unlock our call against new joiners
 {"t":"call_mute"/"call_screen"/"call_leave", …}   // call presence
 {"t":"ping"}                                 // keepalive: resets the idle timeout
 
 // server → client (stream)
 {"t":"hello", "you":"u_…", "room":"office", "token":"…", "users":[…], "call":[…]}
+                                  // +"client_version":"0.0.34" when the server knows the
+                                  // version of the client bundle it serves (the `version` file the
+                                  // client build writes into client/dist). A page whose own build
+                                  // version differs opens a blocking modal with a refresh button;
+                                  // absent (older servers, dev) = no check.
 {"t":"joined"/"left"} {"t":"chat", …} {"t":"typing", …} {"t":"error","code":"…"}
-{"t":"call_start", "participants":[…], "zone":"MeetingRoom", "ticket":"…"}
+{"t":"call_start", "participants":[…], "zone":"MeetingRoom", "ticket":"…", "locked":true}
+                                  // "locked" only when true: the call is closed to joiners
 {"t":"call_leave","id":"u_…", "zone":"…"} {"t":"call_end","reason":"last_left","zone":"…"}
 {"t":"call_mute"/"call_screen", …}          // participant presence
+{"t":"call_lock","from":"u_…","on":true}  // a participant locked the call (room-wide, sender included)
+// hello also carries "call_locked":true for a user whose call is locked (reconnect)
 
 // datagrams (both directions)
 {"m":[{"id":"u_…","x":41.5,"y":12.75,"d":"e","mv":1,"s":4821,"sz":true}, …]}
@@ -36,6 +45,10 @@ JSON lines (join/leave, chat, typing, call state, keepalive, errors);
   powers the headphone badge and the zone-rectangle highlight on every client.
   `zone` marks a zone call (a room can carry several concurrent calls — one
   per occupied jitsi zone plus the proximity bubble).
+- **Join catch-up**: a room joiner also gets one `call_start` per running
+  call (roster + lock state, no ticket) — always *after* the `hello`,
+  because the client's hello handler resets its call state and would wipe an
+  earlier `call_start`.
 - `ticket` rides `call_start` per participant ([`moq-sfu.md`](moq-sfu.md)) and
   admits the media session at `/moq`. A mid-call `ticket` request
   (`{"t":"ticket"}`) gets a fresh one back (`{"t":"ticket","ticket":"…"}`,
@@ -90,6 +103,11 @@ server in the 50 ms tick.
   later joins get `room_full`) and each call at `--call-cap` participants
   (default 10): over-cap users stay bystanders and are re-admitted when a
   slot frees (the one-join-per-tick rule already trickle-paces it).
+  Any participant may `call_lock` a call closed: while locked the server
+  pulls in no new joiners (existing members and leavers are unaffected),
+  and a pair standing in the locked bubble's area forms their own bubble
+  instead of stalling. A fresh call always starts unlocked. The client
+  draws the room's proximity bubble for everyone, red while locked.
   Voice-only degradation engages at a full call (10 participants) and is
   UI-enforced; the encode budget additionally halves fps + bitrate for
   calls of 6+ (chosen at encoder build, never retuned live —

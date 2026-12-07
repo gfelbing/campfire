@@ -14,6 +14,7 @@ import { openProfileLayer, type Identity } from "./ui/profile";
 import { deriveLook, parseColor, normalizeLook } from "./world/characters";
 import { createPresence } from "./ui/presence";
 import { createSidebar } from "./ui/sidebar";
+import { openUpdateModal, versionMismatch } from "./ui/update";
 import { isWalkablePoint, parseMap, tileAt, zoneContains, type MapData, type Zone } from "./world/mapdata";
 import { createWorld, drawBubble, followCamera } from "./world/render";
 
@@ -214,15 +215,17 @@ async function main(): Promise<void> {
   // concurrent calls (one per occupied jitsi zone); a user is in at most
   // one of them.
   const calls = new Map<string, Set<string>>();
+  // The locked calls (docs/arch/protocol.md `call_lock`), same keys:
+  // a locked proximity bubble is drawn red and visible to the whole room.
+  const lockedCalls = new Set<string>();
+  // The stale-client modal (docs/arch/protocol.md `client_version`) opens
+  // at most once per page load, even if the connection drops and the
+  // hello re-arrives.
+  let updateModalShown = false;
   const inCallAll = (): Set<string> => {
     const all = new Set<string>();
     for (const s of calls.values()) for (const id of s) all.add(id);
     return all;
-  };
-  /** Zone key of the call containing us, if any. */
-  const myCallKey = (): string | undefined => {
-    for (const [k, s] of calls) if (s.has(myId)) return k;
-    return undefined;
   };
   const refreshCallUi = (): void => {
     const inCall = inCallAll();
@@ -237,6 +240,15 @@ async function main(): Promise<void> {
   const conn = new Connection(opts.room, identity.name, identity.color, identity.look, loadStatus(), {
     onHello: (h) => {
       myId = h.you;
+      // Stale page (docs/arch/protocol.md `client_version`): the server
+      // serves a different client version than this page loaded — offer a
+      // refresh. A server without the version file cannot detect a
+      // mismatch (silent no-op).
+      const served = h.client_version;
+      if (served !== undefined && !updateModalShown && versionMismatch(__CAMPFIRE_VERSION__, served)) {
+        updateModalShown = true;
+        openUpdateModal(__CAMPFIRE_VERSION__, served);
+      }
       const me = h.users.find((u) => u.id === h.you);
       if (me) {
         x = me.x;
@@ -269,15 +281,19 @@ async function main(): Promise<void> {
       // catch-up `call_start`s (sent right after) refine the zone key.
       calls.clear();
       calls.set("", new Set(h.call.map((u) => u.id)));
+      lockedCalls.clear();
+      // hello's catch-up covers the call WE are in (a bystander's lock
+      // state arrives via the per-call call_start catch-up right after).
+      if (h.call_locked === true && h.call.some((u) => u.id === h.you)) lockedCalls.add("");
       const mine = calls.get("")!;
       if (mine.has(myId)) {
-        void manager.rejoinCall(h.call, h.ticket);
+        void manager.rejoinCall(h.call, h.ticket, h.call_locked === true);
       } else if (manager.inCall()) {
         manager.onCallEnd("ended while you were disconnected");
       }
-      // A mid-call room joiner may already have received the room-wide
-      // `call_start` catch-up before this `hello`; now that the roster is
-      // known, light up the in-call badges (docs/arch/protocol.md).
+      // The room-wide `call_start` catch-ups arrive right after this `hello`
+      // (docs/arch/protocol.md); their handlers light up the in-call badges
+      // once the roster is known.
       refreshCallUi();
     },
     onJoined: (u: UserBrief) => {
@@ -323,16 +339,20 @@ async function main(): Promise<void> {
     },
     // Bubble state (docs/arch/protocol.md): the manager owns the state machine;
     // the room-wide call *state* also drives the headphone badges.
-    onCallStart: (ps, zone, ticket) => {
+    onCallStart: (ps, zone, ticket, locked) => {
       const key = zone ?? "";
       calls.set(key, new Set(ps.map((p) => p.id)));
+      // The roster broadcast is the authoritative lock state for this call
+      // (catch-up on join and re-sync on membership change alike).
+      if (locked === true) lockedCalls.add(key);
+      else lockedCalls.delete(key);
       // A roster containing us replaces any stale provisional membership
       // (a user is in at most one call).
       if (calls.get(key)!.has(myId)) {
         for (const [k, s] of calls) {
           if (k !== key && s.has(myId)) calls.delete(k);
         }
-        manager.onCallStart(ps, ticket);
+        manager.onCallStart(ps, ticket, locked === true);
       }
       refreshCallUi();
     },
@@ -343,7 +363,10 @@ async function main(): Promise<void> {
         // A leaver from our call also tears down our media state.
         if (s.has(myId)) manager.onCallLeave(id);
         s.delete(id);
-        if (s.size === 0) calls.delete(key);
+        if (s.size === 0) {
+          calls.delete(key);
+          lockedCalls.delete(key);
+        }
       }
       refreshCallUi();
     },
@@ -351,10 +374,24 @@ async function main(): Promise<void> {
       const key = zone ?? "";
       if (calls.get(key)?.has(myId)) manager.onCallEnd(reason);
       calls.delete(key);
+      lockedCalls.delete(key);
       refreshCallUi();
     },
     onCallMute: (id, a, v) => manager.onCallMute(id, a, v),
     onCallScreen: (id, on) => manager.onCallScreen(id, on),
+    onCallLock: (id, on) => {
+      manager.onCallLock(id, on);
+      // The broadcast names the toggler, not the call: find `id`'s call
+      // (a user is in at most one) and flip its lock state. The next tick
+      // redraws the bubble; badges are unaffected (membership didn't change).
+      for (const [k, s] of calls) {
+        if (s.has(id)) {
+          if (on) lockedCalls.add(k);
+          else lockedCalls.delete(k);
+          break;
+        }
+      }
+    },
     onTicket: (ticket) => manager.onTicket(ticket),
     // exitUrl zones (README roadmap "Map enhancements"): the server owns
     // the URL → map-id rule and tells us the target; same name + color.
@@ -421,6 +458,7 @@ async function main(): Promise<void> {
   );
   const callUI = createCallUI(ui, {
     onHangup: () => manager.hangup(),
+    onToggleLock: () => manager.toggleLock(),
   });
   const manager = new CallManager(conn, {
     onPhase: (ph) => {
@@ -440,6 +478,8 @@ async function main(): Promise<void> {
       callUI.setLocalVideo(v);
     },
     onLocalScreen: (on) => header.setScreen(on),
+    onLocalScreenStream: (s) => callUI.setLocalScreenStream(s),
+    onCallLock: (on) => callUI.setLocked(on),
     onLog: (t) => toast(t),
     onCallSound: (s) => playCallSound(s),
   }, opts.room);
@@ -638,16 +678,17 @@ async function main(): Promise<void> {
       const zone = map.zones.find((z) => z.jitsiRoom === k || z.name === k);
       if (zone) rects.push(zone);
     }
-    const key = myCallKey();
-    const myRoster = key !== undefined ? calls.get(key)! : undefined;
+    const bubbleRoster = calls.get("");
+    const bubbleLocked = bubbleRoster !== undefined && lockedCalls.has("");
     if (live) {
-      // The circle shows only our own proximity bubble; zone members in
-      // other zones are already covered by their rects.
+      // The circle shows the room's proximity bubble to everyone (like the
+      // zone rects), red while locked (docs/arch/protocol.md `call_lock`);
+      // zone members in other zones are already covered by their rects.
       const pts: Array<[number, number]> = [];
-      if (myRoster && key === "") {
-        if (myId !== "" && myRoster.has(myId)) pts.push([x, y]);
+      if (bubbleRoster) {
+        if (myId !== "" && bubbleRoster.has(myId)) pts.push([x, y]);
         const tiles = world.manager.positions();
-        for (const id of myRoster) {
+        for (const id of bubbleRoster) {
           if (id !== myId) {
             const p = tiles.get(id);
             if (p) pts.push(p);
@@ -655,9 +696,9 @@ async function main(): Promise<void> {
         }
       }
       // A rebuilt bubble is a pixel change → dirty the scene.
-      if (drawBubble(world, rects, pts)) world.markDirty();
+      if (drawBubble(world, rects, pts, bubbleLocked)) world.markDirty();
     } else {
-      if (drawBubble(world, [], [])) world.markDirty();
+      if (drawBubble(world, [], [], false)) world.markDirty();
     }
 
     // The stop is edge-triggered: behind the 2 Hz idle gate the final

@@ -105,6 +105,7 @@ pub async fn handle_wt(
                 conn,
                 state.metrics.clone(),
                 forced_name,
+                state.client_version.clone(),
             ));
             StatusCode::OK.into_response()
         }
@@ -158,6 +159,7 @@ async fn session_task(
     conn: quinn::Connection,
     metrics: Metrics,
     forced_name: Option<String>,
+    client_version: Option<String>,
 ) {
     metrics.session_open();
     // (room, user id) once joined, so the datagram tasks can attribute
@@ -243,6 +245,7 @@ async fn session_task(
                 session_id,
                 metrics.clone(),
                 forced_name,
+                client_version.as_deref(),
             )
             .await
         }
@@ -271,6 +274,7 @@ async fn run_command_stream<S>(
     session_id: u64,
     metrics: Metrics,
     forced_name: Option<String>,
+    client_version: Option<&str>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
 {
@@ -342,6 +346,7 @@ async fn run_command_stream<S>(
                         session_id,
                         &metrics,
                         forced_name.as_deref(),
+                        client_version,
                     ) {
                         break 'read;
                     }
@@ -380,6 +385,7 @@ fn dispatch(
     session_id: u64,
     metrics: &Metrics,
     forced_name: Option<&str>,
+    client_version: Option<&str>,
 ) -> bool {
     match campfire_protocol::from_line::<ClientMsg>(line) {
         Ok(ClientMsg::Join {
@@ -424,18 +430,37 @@ fn dispatch(
                 dtx.clone(),
             ) {
                 Ok(joined) => {
-                    let you = joined.you;
+                    let you = joined.you.clone();
                     *session = Some((room.clone(), you.clone(), name.to_owned()));
                     *who.lock().unwrap() = Some((room.clone(), you.clone()));
+                    // The running calls' catch-up rosters follow the hello
+                    // (docs/arch/protocol.md): the client's hello handler
+                    // resets its call state, so an earlier `call_start`
+                    // would be wiped.
+                    let catchup = joined.catchup;
                     let msg = ServerMsg::Hello {
                         you,
                         token: joined.token,
-                        room,
+                        room: room.clone(),
                         users: joined.users,
                         call: joined.call,
                         ticket: joined.ticket,
+                        call_locked: joined.call_locked,
+                        client_version: client_version.map(str::to_owned),
                     };
-                    tx.try_send(msg).is_ok()
+                    let ok = tx.try_send(msg).is_ok();
+                    if ok {
+                        for c in catchup {
+                            let _ = tx.try_send(ServerMsg::CallStart {
+                                room: room.clone(),
+                                participants: c.participants,
+                                zone: c.zone,
+                                ticket: None,
+                                locked: c.locked,
+                            });
+                        }
+                    }
+                    ok
                 }
                 Err(crate::world::JoinError::RoomFull) => send(tx, ErrorCode::RoomFull),
                 Err(crate::world::JoinError::UnknownRoom) => send(tx, ErrorCode::UnknownRoom),
@@ -507,6 +532,12 @@ fn dispatch(
                 return send(tx, ErrorCode::BadMessage);
             };
             call_result(world.call_screen(&room, &id, on), tx)
+        }
+        Ok(ClientMsg::CallLock { on }) => {
+            let Some((room, id, _)) = session.clone() else {
+                return send(tx, ErrorCode::BadMessage);
+            };
+            call_result(world.call_lock(&room, &id, on), tx)
         }
         Ok(ClientMsg::CallLeave) => {
             let Some((room, id, _)) = session.clone() else {

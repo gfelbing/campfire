@@ -260,6 +260,11 @@ async fn bubble_six_members_join_drop_and_walk_away() {
     // each newcomer the only candidate): the roster grows by one each
     // time.
     let (mut c, c_id, _ct) = join(addr, "office", "carol").await;
+    // Carol joins a room whose bubble is running: the join catch-up (the
+    // current roster, delivered right after the hello) precedes the growth
+    // broadcast that pulls her in.
+    let catchup = c.next_call_start().await;
+    expect_ids(&catchup, &[&a_id, &b_id]);
     tokio::time::sleep(Duration::from_millis(150)).await;
     for u in [&mut a, &mut b, &mut c, &mut g] {
         let p = u.next_call_start().await;
@@ -267,6 +272,8 @@ async fn bubble_six_members_join_drop_and_walk_away() {
     }
 
     let (mut d, d_id, _dt) = join(addr, "office", "dave").await;
+    let catchup = d.next_call_start().await;
+    expect_ids(&catchup, &[&a_id, &b_id, &c_id]);
     tokio::time::sleep(Duration::from_millis(150)).await;
     for u in [&mut a, &mut b, &mut c, &mut d, &mut g] {
         let p = u.next_call_start().await;
@@ -274,6 +281,8 @@ async fn bubble_six_members_join_drop_and_walk_away() {
     }
 
     let (mut e, e_id, _et) = join(addr, "office", "erin").await;
+    let catchup = e.next_call_start().await;
+    expect_ids(&catchup, &[&a_id, &b_id, &c_id, &d_id]);
     tokio::time::sleep(Duration::from_millis(150)).await;
     for u in [&mut a, &mut b, &mut c, &mut d, &mut e, &mut g] {
         let p = u.next_call_start().await;
@@ -281,6 +290,8 @@ async fn bubble_six_members_join_drop_and_walk_away() {
     }
 
     let (mut f, f_id, _ft) = join(addr, "office", "frank").await;
+    let catchup = f.next_call_start().await;
+    expect_ids(&catchup, &[&a_id, &b_id, &c_id, &d_id, &e_id]);
     tokio::time::sleep(Duration::from_millis(150)).await;
     for u in [&mut a, &mut b, &mut c, &mut d, &mut e, &mut f, &mut g] {
         let p = u.next_call_start().await;

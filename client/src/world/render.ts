@@ -268,9 +268,10 @@ export async function createWorld(
 }
 
 /** Draw the call areas: every live jitsi zone call highlights its zone
- *  rectangle (README roadmap "Map enhancements"); our own proximity bubble
- *  is the one-tile circle around the centroid of its participants (README
- *  §6.3). Empty `pts` and `rects` clear it.
+ *  rectangle (README roadmap "Map enhancements"); the proximity bubble is
+ *  the one-tile circle around the centroid of its participants, shown to
+ *  the whole room (README §6.3). A locked bubble draws red (docs/arch/
+ *  protocol.md `call_lock`); empty `pts` and `rects` clear it.
  *
  *  Dirty-checked: the tick calls this every frame, and `clear()` + re-fill
  *  rebuilds the Graphics geometry each time — for a stationary player in a
@@ -280,14 +281,17 @@ export async function createWorld(
  *  dirty the scene for the on-demand renderer). */
 let bubbleRects: Zone[] | null = null;
 let bubblePts: Array<[number, number]> | null = null;
+let bubbleLocked = false;
 export function drawBubble(
   world: World,
   rects: Zone[],
   pts: Array<[number, number]>,
+  locked: boolean,
 ): boolean {
   if (
     bubbleRects &&
     bubblePts &&
+    bubbleLocked === locked &&
     bubbleRects.length === rects.length &&
     bubblePts.length === pts.length &&
     bubbleRects.every((z, i) => z === rects[i]) &&
@@ -297,6 +301,7 @@ export function drawBubble(
   }
   bubbleRects = rects.slice();
   bubblePts = pts.map((p) => [p[0], p[1]] as [number, number]);
+  bubbleLocked = locked;
   world.bubble.clear();
   const ts = world.map.tileSize;
   for (const z of rects) {
@@ -306,7 +311,7 @@ export function drawBubble(
       .fill({ color: 0x58a858, alpha: 0.15 })
       .stroke({ width: 2, color: 0x58a858, alpha: 0.6 });
   }
-  if (pts.length === 0) return false;
+  if (pts.length === 0) return true;
   let cx = 0;
   let cy = 0;
   for (const [x, y] of pts) {
@@ -315,10 +320,13 @@ export function drawBubble(
   }
   cx /= pts.length;
   cy /= pts.length;
+  // Red while locked: a closed bubble must be visible to the whole room
+  // (the caller draws it for bystanders too) and read as "not enterable".
+  const c = locked ? 0xe06060 : 0x58a858;
   world.bubble
     .circle(cx * ts, cy * ts, ts)
-    .fill({ color: 0x58a858, alpha: 0.15 })
-    .stroke({ width: 2, color: 0x58a858, alpha: 0.6 });
+    .fill({ color: c, alpha: 0.15 })
+    .stroke({ width: 2, color: c, alpha: 0.6 });
   return true;
 }
 

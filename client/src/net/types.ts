@@ -87,6 +87,14 @@ export type ServerMsg =
       /** The user's media ticket when they are in an active call
        *  (reconnect catch-up, docs/arch/moq-sfu.md). Present only then. */
       ticket?: string;
+      /** The user's call is locked against new joiners (reconnect catch-up
+       *  for `call_lock`). Only present when true. */
+      call_locked?: boolean;
+      /** The version of the client bundle this server serves (the `version`
+       *  file the client build writes into `client/dist`, docs/arch/protocol.md).
+       *  When it differs from the page's own build version, the page offers a
+       *  refresh. Absent on servers without the file. */
+      client_version?: string;
     }
   | { t: "joined"; user: UserBrief }
   | { t: "left"; id: string }
@@ -104,11 +112,17 @@ export type ServerMsg =
       /** The recipient's media ticket when they are a participant of this
        *  call (docs/arch/moq-sfu.md); bystanders get the roster but no ticket. */
       ticket?: string;
+      /** The call is locked against new joiners (docs/arch/protocol.md
+       *  `call_lock`); only present when true. */
+      locked?: boolean;
     }
   | { t: "call_leave"; id: string; zone?: string }
   | { t: "call_end"; reason: string; zone?: string }
   | { t: "call_mute"; id: string; audio: boolean; video: boolean }
   | { t: "call_screen"; id: string; on: boolean }
+  /** `from` locked/unlocked the call they are in (docs/arch/protocol.md
+   *  `call_lock`); room-wide, sender included (as confirmation). */
+  | { t: "call_lock"; from: string; on: boolean }
   | {
       /** A fresh media ticket (docs/arch/moq-sfu.md): the reply to `ticket`,
        *  sent only to the requester. */
@@ -151,6 +165,9 @@ export type ClientMsg =
   | { t: "call_mute"; audio: boolean; video: boolean }
   /** Presence: we started/stopped screen sharing (camera track replaced). */
   | { t: "call_screen"; on: boolean }
+  /** Lock (or unlock) our call against new joiners (docs/arch/protocol.md
+   *  `call_lock`); any participant may toggle it. */
+  | { t: "call_lock"; on: boolean }
   | { t: "call_leave" }
   /** Ask for a fresh media ticket (docs/arch/moq-sfu.md): the sender's
    *  current call membership is re-checked; the reply is `ticket`. */

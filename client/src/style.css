@@ -586,6 +586,34 @@ body {
   line-height: 1.35;
 }
 
+/* Stale-client modal (ui/update.ts): the same layer/card pattern as
+   About, narrower, with no dismiss affordance — the only way out is the
+   refresh button. */
+.update-card {
+  width: min(380px, 90vw);
+  display: grid;
+  gap: 0.6rem;
+}
+
+.update-refresh {
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font: inherit;
+  font-weight: 600;
+  color: #10131a;
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 0.4rem 0.9rem;
+  cursor: pointer;
+}
+
+.update-refresh:hover {
+  filter: brightness(1.12);
+}
+
 .about-label {
   font-size: 0.7rem;
   text-transform: uppercase;
@@ -1211,6 +1239,15 @@ a.about-repo:hover {
   transform: scaleX(-1);
 }
 
+/* the local (own screen) preview tile: NOT mirrored and letterboxed,
+   not cropped — it is the raw capture, "what you are sharing", and the
+   screen's aspect is arbitrary (a 16:9 cover crop would hide content).
+   The rule follows the camera-PiP rule above so it wins the tie. */
+.theater-tile.local-screen video {
+  object-fit: contain;
+  transform: none;
+}
+
 /* center focus overlay: the clicked tile's media element moves here */
 .theater-focus {
   position: absolute;
@@ -1382,10 +1419,11 @@ a.about-repo:hover {
   right: 4px;
 }
 
-/* the theater keeps only the hang-up button (mic/camera/screen live in
-   the top bar) */
+/* the theater keeps the lock + hang-up buttons (mic/camera/screen live
+   in the top bar). The lock pushes the pair to the header's right edge;
+   while it is hidden (joining) the hang-up takes over the auto margin. */
+.theater-header .call-lock,
 .theater-header .call-hangup {
-  margin-left: auto;
   font-size: 0.95rem;
   width: 32px;
   height: 28px;
@@ -1399,7 +1437,25 @@ a.about-repo:hover {
   place-items: center;
 }
 
+.theater-header .call-lock {
+  margin-left: auto;
+}
+
+.theater-header .call-lock.hidden + .call-hangup {
+  margin-left: auto;
+}
+
 .theater-header .call-hangup:hover {
   background: #8a3b3b;
   border-color: #8a3b3b;
+}
+
+.theater-header .call-lock:hover {
+  border-color: var(--accent);
+}
+
+/* locked: the same blue "on" treatment as the topbar toggles. */
+.theater-header .call-lock.on {
+  background: #20304a;
+  border-color: #4a90d9;
 }

@@ -33,6 +33,7 @@ const dummySend: CallSignaling = {
   sendBubble: () => {},
   sendCallMute: () => {},
   sendCallScreen: () => {},
+  sendCallLock: () => {},
   sendCallLeave: () => {},
   requestTicket: () => {},
   getRtt: async () => null,
@@ -49,6 +50,8 @@ function dummyHooks(): CallUiHooks & { peers: PeerView[][] } {
     onPeerLevel: () => {},
     onLocalMute: () => {},
     onLocalScreen: () => {},
+    onLocalScreenStream: () => {},
+    onCallLock: () => {},
     onLog: () => {},
     onCallSound: () => {},
   };
@@ -143,5 +146,67 @@ describe("call_start re-syncs while the media prompt is open (B4)", () => {
     await settle();
     expect(m.phase.p).toBe("idle");
     expect(tickets).toEqual([]);
+  });
+});
+
+describe("call lock (docs/arch/protocol.md call_lock)", () => {
+  const locksSent: boolean[] = [];
+  const send: CallSignaling = { ...dummySend, sendCallLock: (on) => locksSent.push(on) };
+  const proto = CallManager.prototype as unknown as ManagerInternals;
+
+  beforeEach(() => {
+    locksSent.length = 0;
+    vi.spyOn(proto, "acquireMedia").mockImplementation(async () => new MediaStream());
+    vi.spyOn(proto, "startMedia").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  };
+
+  it("toggles the lock only while in a call; leaving clears it", async () => {
+    const locksSeen: boolean[] = [];
+    const hooks = dummyHooks();
+    hooks.onCallLock = (on) => locksSeen.push(on);
+    const m = new CallManager(send, hooks, "room");
+    m.setSelfId("me");
+    m.toggleLock(); // idle: no call to lock
+    expect(m.locked).toBe(false);
+    expect(locksSent).toEqual([]);
+    m.onCallStart([user("me"), user("a")], "t1");
+    await settle();
+    m.toggleLock();
+    expect(m.locked).toBe(true);
+    expect(locksSent).toEqual([true]);
+    m.toggleLock();
+    expect(m.locked).toBe(false);
+    expect(locksSent).toEqual([true, false]);
+    m.hangup();
+    expect(m.locked).toBe(false);
+    expect(locksSeen).toEqual([true, false, false]); // reset announces unlock
+  });
+
+  it("applies a peer's toggle; a roster re-sync is catch-up", async () => {
+    const locksSeen: boolean[] = [];
+    const hooks = dummyHooks();
+    hooks.onCallLock = (on) => locksSeen.push(on);
+    const m = new CallManager(send, hooks, "room");
+    m.setSelfId("me");
+    m.onCallStart([user("me"), user("a")], "t1");
+    await settle();
+    m.onCallLock("a", true);
+    expect(m.locked).toBe(true);
+    // The server never echoes our own toggle (optimistic local update).
+    m.onCallLock("me", false);
+    expect(m.locked).toBe(true);
+    // A re-sync roster carries the authoritative state (no ticket: a
+    // ticketed re-sync would start the mocked, throwing video session).
+    m.onCallStart([user("me"), user("a")], undefined, false);
+    expect(m.locked).toBe(false);
+    expect(locksSeen).toEqual([true, false]);
   });
 });

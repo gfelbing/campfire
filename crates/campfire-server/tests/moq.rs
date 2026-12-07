@@ -105,8 +105,8 @@ impl WtClient {
 }
 
 /// Connect + join, returning (client, own id). A joiner into a room with a
-/// running call gets a catch-up `CallStart` (bystander: no ticket) before
-/// their own `Hello`.
+/// running call gets a catch-up `CallStart` (bystander: no ticket) after
+/// their own `Hello` (docs/arch/protocol.md).
 async fn join(addr: SocketAddr, room: &str, name: &str) -> (WtClient, String) {
     let mut c = WtClient::connect(addr).await;
     c.send(&ClientMsg::Join {

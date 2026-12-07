@@ -41,6 +41,12 @@ pub struct Call {
     /// is bounded by the zone's rectangle instead of the one-tile bubble
     /// radius. `None` = ordinary proximity bubble.
     pub zone: Option<String>,
+    /// Locked against new joiners (docs/arch/protocol.md `call_lock`):
+    /// `bubble_joins` skips the call and `create_proximity_call` treats it
+    /// as closed (a nearby pair forms their own bubble, the same way an
+    /// over-cap call is bypassed). Existing members and leavers are
+    /// unaffected; a new call starts unlocked.
+    pub locked: bool,
 }
 
 impl Call {

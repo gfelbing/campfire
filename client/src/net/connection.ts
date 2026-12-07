@@ -28,6 +28,13 @@ export interface ConnHandlers {
     /** Media ticket for an active call (reconnect catch-up, docs/arch/moq-sfu.md
      *  §7). Present only when the user is in a call. */
     ticket?: string;
+    /** The user's call is locked against new joiners (reconnect catch-up
+     *  for `call_lock`). Present only when true. */
+    call_locked?: boolean;
+    /** The version of the client bundle this server serves (docs/arch/
+     *  protocol.md); a mismatch with this page's build version offers a
+     *  refresh. Absent on servers without the version file. */
+    client_version?: string;
   }) => void;
   onJoined: (u: UserBrief) => void;
   onLeft: (id: string) => void;
@@ -45,6 +52,7 @@ export interface ConnHandlers {
     participants: UserBrief[],
     zone?: string,
     ticket?: string,
+    locked?: boolean,
   ) => void;
   /** A participant left the ongoing bubble (huddles, Phase 6). */
   onCallLeave: (id: string, zone?: string) => void;
@@ -52,6 +60,11 @@ export interface ConnHandlers {
   onCallEnd: (reason: string, zone?: string) => void;
   onCallMute: (id: string, audio: boolean, video: boolean) => void;
   onCallScreen: (id: string, on: boolean) => void;
+  /** `from` locked/unlocked the call we are in (`call_lock`);
+   *  room-wide, sender included — the echo of our own toggle arrives too
+   *  (the map rendering needs it) and `manager.onCallLock` ignores it.
+   *  We already updated optimistically. */
+  onCallLock: (from: string, on: boolean) => void;
   /** Stepped onto an `exitUrl` zone: the server resolved the URL to a map
    *  id (README roadmap "Map enhancements"); navigate there with the same
    *  name + color. */
@@ -220,6 +233,12 @@ export class Connection {
     this.transport?.sendMsg({ t: "call_screen", on });
   }
 
+  /** Lock (or unlock) our call against new joiners (docs/arch/protocol.md
+   *  `call_lock`); any participant may toggle it. */
+  sendCallLock(on: boolean): void {
+    this.transport?.sendMsg({ t: "call_lock", on });
+  }
+
   sendCallLeave(): void {
     this.transport?.sendMsg({ t: "call_leave" });
   }
@@ -321,7 +340,7 @@ export class Connection {
         this.handlers.onUserStatus(msg.id, msg.status);
         break;
       case "call_start":
-        this.handlers.onCallStart(msg.participants, msg.zone, msg.ticket);
+        this.handlers.onCallStart(msg.participants, msg.zone, msg.ticket, msg.locked);
         break;
       case "call_leave":
         this.handlers.onCallLeave(msg.id, msg.zone);
@@ -334,6 +353,9 @@ export class Connection {
         break;
       case "call_screen":
         this.handlers.onCallScreen(msg.id, msg.on);
+        break;
+      case "call_lock":
+        this.handlers.onCallLock(msg.from, msg.on);
         break;
       case "ticket":
         this.handlers.onTicket(msg.ticket);

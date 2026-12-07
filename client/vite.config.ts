@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { defineConfig } from "vite";
+import { readFileSync, writeFileSync } from "node:fs";
+import { defineConfig, type Plugin } from "vite";
 
 // The client is embedded into the server binary (docs/arch/overview.md): base "/" so all
 // asset URLs are origin-relative.
@@ -15,7 +15,19 @@ const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), 
   version: string;
 };
 
+// `dist/version`: the served client's version, read by the server at startup
+// and shipped in `hello` as `client_version` (docs/arch/protocol.md) so an
+// outdated page can offer a refresh. Written after the bundle (emptyOutDir
+// runs before it), so it lands at the root of `dist` next to index.html.
+const versionFilePlugin: Plugin = {
+  name: "campfire-version-file",
+  writeBundle() {
+    writeFileSync(new URL("./dist/version", import.meta.url), `${pkg.version}\n`);
+  },
+};
+
 export default defineConfig({
+  plugins: [versionFilePlugin],
   base: "/",
   define: {
     __CAMPFIRE_DEBUG__: JSON.stringify(debug),

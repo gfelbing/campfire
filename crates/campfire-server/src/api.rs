@@ -68,6 +68,12 @@ pub struct AppState {
     /// Live SSE fallback sessions, keyed by their per-session secret (S1).
     /// State-owned, not process-global (Q1).
     pub fallback: FallbackMap,
+    /// The version of the client bundle this process serves (the `version`
+    /// file the client build writes into `client/dist`, docs/arch/protocol.md):
+    /// shipped in every `hello` as `client_version` so an outdated page can
+    /// offer a refresh. `None` when the file is absent (incomplete dev dist,
+    /// pre-version-file builds) — the check then degrades to "unknown".
+    pub client_version: Option<String>,
 }
 
 impl AppState {
@@ -111,8 +117,22 @@ impl AppState {
             auth,
             wt_tickets: Arc::new(Mutex::new(HashMap::new())),
             fallback: Arc::new(Mutex::new(HashMap::new())),
+            client_version: read_client_version(&cfg.static_dir),
         }
     }
+}
+
+/// The version of the client this process serves: the `version` file from
+/// the runtime static dir (dev) or the compile-time embed (deploy). A
+/// missing or blank file yields `None` — the version check must degrade
+/// gracefully, never fail startup.
+fn read_client_version(static_dir: &Option<PathBuf>) -> Option<String> {
+    let text = match static_dir {
+        Some(dir) => std::fs::read_to_string(dir.join("version")).ok()?,
+        None => STATIC.get_file("version")?.contents_utf8()?.to_owned(),
+    };
+    let text = text.trim().to_owned();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Call once at process start (used for the health payload).
@@ -587,9 +607,11 @@ async fn fallback_event(
                 dtx,
             ) {
                 Ok(joined) => {
-                    // The bounded channel buffers the hello until the SSE
-                    // stream claims the receiver (queue size MSG_QUEUE; the
-                    // hello is the only message before that).
+                    // The bounded channel buffers the hello (and the call
+                    // catch-up that follows it — the client's hello handler
+                    // resets its call state, so the order is contractual)
+                    // until the SSE stream claims the receiver (queue size
+                    // MSG_QUEUE).
                     let _ = hello_tx.try_send(ServerMsg::Hello {
                         you: joined.you.clone(),
                         token: joined.token,
@@ -597,7 +619,18 @@ async fn fallback_event(
                         users: joined.users,
                         call: joined.call,
                         ticket: joined.ticket,
+                        call_locked: joined.call_locked,
+                        client_version: state.client_version.clone(),
                     });
+                    for c in joined.catchup {
+                        let _ = hello_tx.try_send(ServerMsg::CallStart {
+                            room: room.clone(),
+                            participants: c.participants,
+                            zone: c.zone,
+                            ticket: None,
+                            locked: c.locked,
+                        });
+                    }
                     joined.you
                 }
                 Err(e) => {
@@ -728,6 +761,9 @@ async fn fallback_event(
                 }
                 ClientMsg::CallScreen { on } => {
                     let _ = state.world.call_screen(&room, &user_id, on);
+                }
+                ClientMsg::CallLock { on } => {
+                    let _ = state.world.call_lock(&room, &user_id, on);
                 }
                 ClientMsg::CallLeave => {
                     let _ = state.world.call_leave(&room, &user_id);
@@ -955,5 +991,28 @@ fn mime_for(path: &str) -> &'static str {
         Some("woff") => "font/woff",
         Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_version_reads_the_static_dir_file() {
+        let dir =
+            std::env::temp_dir().join(format!("campfire-version-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("version"), "  9.9.9\n").unwrap();
+        assert_eq!(
+            read_client_version(&Some(dir.clone())).as_deref(),
+            Some("9.9.9")
+        );
+        // Blank = absent (a half-finished dist must not advertise a version).
+        std::fs::write(dir.join("version"), "   ").unwrap();
+        assert_eq!(read_client_version(&Some(dir.clone())), None);
+        std::fs::remove_file(dir.join("version")).unwrap();
+        assert_eq!(read_client_version(&Some(dir.clone())), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

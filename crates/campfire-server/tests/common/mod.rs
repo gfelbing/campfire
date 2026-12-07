@@ -81,6 +81,9 @@ pub async fn start_server_with_auth(
         auth,
         wt_tickets: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         fallback: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        // Tests do not exercise the stale-client check; the embed's
+        // version file would only add build-order coupling.
+        client_version: None,
     };
     let app = campfire_server::api::router(state);
     tokio::spawn(campfire_server::run_endpoint_with_metrics(

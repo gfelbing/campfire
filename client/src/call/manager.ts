@@ -95,6 +95,13 @@ export interface CallUiHooks {
   onLocalMute: (audio: boolean, video: boolean) => void;
   /** Our screen share started/stopped (button styling). */
   onLocalScreen: (on: boolean) => void;
+  /** Our call's lock state changed (we toggled it or a peer did):
+   *  while locked, the server stops pulling new joiners in. */
+  onCallLock: (on: boolean) => void;
+  /** Our raw screen capture for the LOCAL preview tile (local only — the
+   *  published rendition is the uplink's own encoding), or `null` when
+   *  the share ends. */
+  onLocalScreenStream: (stream: MediaStream | null) => void;
   /** A local log/system line (errors, connection issues). */
   onLog: (text: string) => void;
   /** Bubble notification sound: `"enter"` on entering, `"leave"` on leaving. */
@@ -107,6 +114,7 @@ export interface CallSignaling {
   sendBubble(off: boolean): void;
   sendCallMute(audio: boolean, video: boolean): void;
   sendCallScreen(on: boolean): void;
+  sendCallLock(on: boolean): void;
   sendCallLeave(): void;
   /** Ask the server for a fresh media ticket (docs/arch/moq-sfu.md): the
    *  reply arrives as `onTicket`. The media session asks when it dies
@@ -132,6 +140,10 @@ export class CallManager {
   private autoVoicedOff = false;
   /** True while the camera video track carries our screen. */
   screenOn = false;
+  /** The call is locked against new joiners (docs/arch/protocol.md
+   *  `call_lock`): the server enforces it, we track it for the 🔒 button.
+   *  Any participant may toggle it; a fresh call starts unlocked. */
+  locked = false;
 
   private selfId = "";
   /** Per-participant `call_mute`/`call_screen` presence. */
@@ -149,7 +161,7 @@ export class CallManager {
    *  media prompt was open ("joining") — the in-flight join applies this
    *  (fresh roster + fresh single-use ticket) instead of the stale one it
    *  was started with. `reset()` clears it. */
-  private pendingResync: { participants: UserBrief[]; ticket?: string } | null = null;
+  private pendingResync: { participants: UserBrief[]; ticket?: string; locked: boolean } | null = null;
   private localStream: MediaStream | null = null;
   /** The mic track as published (the raw capture): mute toggles and
    *  `getSettings().deviceId` read it. */
@@ -323,8 +335,21 @@ export class CallManager {
       this.screenOn = true;
       this.send.sendCallScreen(true);
       this.hooks.onLocalScreen(true);
+      this.hooks.onLocalScreenStream(stream);
       this.hooks.onLog("screen share started");
     })();
+  }
+
+  /** Lock (or unlock) the call against new joiners (docs/arch/protocol.md
+   *  `call_lock`): any participant may toggle it. The server is the rule
+   *  owner — we optimistically flip the local state and button; the peers
+   *  hear it via the `call_lock` broadcast. */
+  toggleLock(): void {
+    if (this.phase.p !== "in-call") return;
+    this.locked = !this.locked;
+    this.send.sendCallLock(this.locked);
+    this.hooks.onCallLock(this.locked);
+    this.hooks.onLog(this.locked ? "call locked — new joiners are held out" : "call unlocked");
   }
 
   /** Unregister the uplink's screen rendition and release the capture. */
@@ -336,6 +361,7 @@ export class CallManager {
     this.screenStream = null;
     this.send.sendCallScreen(false);
     this.hooks.onLocalScreen(false);
+    this.hooks.onLocalScreenStream(null);
     this.hooks.onLog("screen share stopped");
   }
 
@@ -344,12 +370,18 @@ export class CallManager {
   /** Room-wide (headphone badge) and, when we are in the roster, our
    *  authoritative bubble state: created or joined (auto-join on approach,
    *  docs/arch/protocol.md), or a roster re-sync while we are already in. */
-  onCallStart(participants: UserBrief[], ticket?: string): void {
+  onCallStart(participants: UserBrief[], ticket?: string, locked = false): void {
     const selfIn = participants.some((u) => u.id === this.selfId);
     if (!selfIn) {
       // Bystander: badge only (the avatar layer reads the roster from
       // main.ts's `onCallStart`); nothing to do here.
       return;
+    }
+    // The roster re-broadcast carries the call's current lock state
+    // (catch-up for joiners and reconnects alike).
+    if (this.locked !== locked) {
+      this.locked = locked;
+      this.hooks.onCallLock(locked);
     }
     if (this.phase.p === "in-call") {
       // Re-sync: a newcomer joined. Open a downlink for anyone we do not
@@ -375,7 +407,7 @@ export class CallManager {
       // the in-flight auto-join would otherwise enter with the stale
       // roster/ticket it was started with. Stash it; the join's
       // resolution applies it (below).
-      this.pendingResync = { participants, ticket };
+      this.pendingResync = { participants, ticket, locked };
       return;
     }
     if (this.phase.p !== "idle") return;
@@ -405,7 +437,11 @@ export class CallManager {
       // `call_start` carried.
       const resync = this.pendingResync;
       this.pendingResync = null;
-      this.enterCall(resync?.participants ?? participants, resync?.ticket ?? ticket);
+      this.enterCall(
+        resync?.participants ?? participants,
+        resync?.ticket ?? ticket,
+        resync?.locked ?? false,
+      );
     })();
   }
 
@@ -442,7 +478,7 @@ export class CallManager {
    *  rides it; audio requests its own). A refresh
    *  loses `localStream`, so the media is re-acquired (the mic permission
    *  was granted on the original join, so no new prompt). */
-  async rejoinCall(participants: UserBrief[], ticket?: string): Promise<void> {
+  async rejoinCall(participants: UserBrief[], ticket?: string, locked = false): Promise<void> {
     if (this.phase.p === "joining") {
       // An auto-join is already in flight (media prompt open): let it
       // finish with its own ticket (tickets are valid for 30 s).
@@ -461,6 +497,11 @@ export class CallManager {
       }
     }
     this.roster = participants;
+    // The hello's catch-up carries the call's lock state (rejoin path).
+    if (this.locked !== locked) {
+      this.locked = locked;
+      this.hooks.onCallLock(locked);
+    }
     const others = participants.filter((u) => u.id !== this.selfId);
     this.setPhase({ p: "in-call", participants: others });
     this.maybeAutoVoiceOnly();
@@ -486,6 +527,17 @@ export class CallManager {
     const cur = this.presence.get(id) ?? { audio: true, video: true, screen: false };
     this.presence.set(id, { ...cur, screen: on });
     this.pushPeers();
+  }
+
+  /** A peer locked/unlocked the call we are in (`call_lock`); the echo of
+   *  our own toggle arrives too (it is room-wide) but is ignored — we
+   *  already updated optimistically. */
+  onCallLock(id: string, on: boolean): void {
+    if (id === this.selfId) return;
+    if (this.locked !== on) {
+      this.locked = on;
+      this.hooks.onCallLock(on);
+    }
   }
 
   /** A validation error: a signaling message was refused. */
@@ -790,8 +842,12 @@ export class CallManager {
 
   /** We are in the bubble with `participants` (including us): enter the
    *  call and open the media sessions. */
-  private enterCall(participants: UserBrief[], ticket?: string): void {
+  private enterCall(participants: UserBrief[], ticket?: string, locked = false): void {
     this.roster = participants;
+    if (locked) {
+      this.locked = true;
+      this.hooks.onCallLock(true);
+    }
     const others = participants.filter((u) => u.id !== this.selfId);
     this.setPhase({ p: "in-call", participants: others });
     this.maybeAutoVoiceOnly();
@@ -1146,6 +1202,9 @@ export class CallManager {
     this.screenStream = null;
     this.screenOn = false;
     this.hooks.onLocalScreen(false);
+    this.hooks.onLocalScreenStream(null);
+    this.locked = false;
+    this.hooks.onCallLock(false);
     this.hooks.onLocalStream(null);
     this.hooks.onPeers([]);
     // Leaving the call: the 🎤/📷 preferences persist (the top-bar buttons
