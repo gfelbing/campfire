@@ -4,6 +4,55 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.35] — 2026-12-07
+
+The locked-bubble release: any participant can close a proximity
+bubble to new joiners — the whole room sees it turn red, and a pair
+standing in the locked footprint forms their own call instead of
+stalling — a fresh tab now sees the calls already running the moment
+it joins, and a page older than the server's build gets a blocking
+refresh prompt instead of a silent protocol drift.
+
+### Added
+
+- Bubble lock: any participant of a proximity call can lock it against
+  new joiners (theater header button, `call_lock`). While locked the
+  server pulls in no one — existing members and leavers are
+  unaffected — and a pair standing inside the locked bubble's area
+  forms their own bubble instead of stalling behind it. The lock is
+  room-wide: the toggle broadcasts to every user in the room (sender
+  included), and the client draws the proximity bubble for everyone,
+  red while locked, green while open. Lock state rides the catch-up
+  messages (`call_start.locked`, `hello.call_locked`), so reconnects
+  and late joiners see it.
+- Stale-client check: the client build writes its version into
+  `dist/version`, the server reads it at startup and echoes it as
+  `hello.client_version`; a page whose own build differs opens a
+  blocking modal whose only exit is a refresh button — at most once
+  per page load. Absent on older servers or dev builds, where the
+  check degrades away.
+
+### Changed
+
+- The dependency line moved within its pins: the crates.io tree picks
+  up serde_json 1.0.157, crypto-bigint 0.7.12, getrandom 0.4.4,
+  memchr 2.8.4 and small patch bumps, and the client's
+  typescript-eslint tree re-resolved. The forks were re-verified:
+  h3-quinn master still carries the fixes but crates.io is still at
+  0.0.10, moq-net 0.3.24 is still the newest 0.3.x release (upstream's
+  0.22.0 is the new-lite-wire redesign — a separate migration, not a
+  fork update), and the @moq/watch / @moq/publish postinstall patches
+  re-apply cleanly. CI runtimes are already current (node 26, rust
+  1.100.1).
+
+### Fixed
+
+- Running calls are visible in a fresh tab: the join catch-up
+  `call_start`s now ride in the join result and are sent *after* the
+  hello by both transports — the client's hello handler resets its
+  call state, so an earlier catch-up was wiped (badges and the bubble
+  circle appeared only on the next membership change).
+
 ## [0.0.34] — 2026-12-05
 
 The crisp release: the world renders sharp at any zoom and draws only
