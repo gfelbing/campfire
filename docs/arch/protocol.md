@@ -21,7 +21,7 @@ JSON lines (join/leave, chat, typing, call state, keepalive, errors);
 
 // server → client (stream)
 {"t":"hello", "you":"u_…", "room":"office", "token":"…", "users":[…], "call":[…]}
-                                  // +"client_version":"0.0.34" when the server knows the
+                                  // +"client_version":"0.0.35" when the server knows the
                                   // version of the client bundle it serves (the `version` file the
                                   // client build writes into client/dist). A page whose own build
                                   // version differs opens a blocking modal with a refresh button;
