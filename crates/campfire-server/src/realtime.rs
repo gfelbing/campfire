@@ -266,6 +266,7 @@ async fn session_task(
 
 /// Read `join`/`chat`/`typing` lines, enforce limits, and relay through the
 /// world. Returns when the stream ends, idles out, or breaks a hard limit.
+#[allow(clippy::too_many_arguments)]
 async fn run_command_stream<S>(
     world: &World,
     stream: S,

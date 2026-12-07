@@ -1919,7 +1919,7 @@ mod tests {
         // bystanders (red locked bubble) need it.
         world.call_lock("office", &a.id, true).unwrap();
         let a_id = a.id.clone();
-        for mut u in [&mut a, &mut b, &mut c] {
+        for u in [&mut a, &mut b, &mut c] {
             'drain: for _ in 0..10 {
                 match u.rx.try_recv().unwrap() {
                     ServerMsg::CallLock { from, on } => {
