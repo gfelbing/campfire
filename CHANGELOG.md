@@ -4,6 +4,97 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.36] — 2026-12-08
+
+The real-presence release: a camera-off call tile no longer sits black
+but shows that person's profile icon — the same avatar they use in the
+world map, hair tinted their color, and the one they actually picked
+(the server was dropping it from the call roster, so everyone else saw
+a name-derived generic face) — the room finally tells a left-running
+machine (auto busy) from a person who stepped away (manual
+be-right-back), right-click walks with the route drawn, the wheel zooms
+in proportion to what you scroll, and the tile map renders without
+seams at any zoom, DPR or fractional camera position.
+
+### Added
+
+- Profile icon on camera-off call tiles: when a participant's video is
+  off, their tile — and your own local PiP — show the same character
+  composite the map avatars and the profile button use (their look,
+  hair tinted their color), centered where the stream would be and
+  upscaled crisp (pixelated). The icon is drawn from the call roster
+  (`UserBrief` color + look) with the same name/id-hash fallbacks as
+  the map avatars; while the character sheets are not loaded yet a
+  colored initial circle stands in, and the stream covers the icon the
+  moment the video turns back on.
+- Status split (issues #3): `away` covered two different things — the
+  automatic window-blur status and the manual "I'll be right back".
+  The protocol now has `busy` (yellow, auto-set on blur,
+  auto-restored on focus) and `brb` (blue, manual); both keep the old
+  away call semantics (muted auto-join), and the legacy wire value
+  `away` reads as `busy`, so pre-split clients stay compatible.
+- Right-click walk with path indicator (issues #4): click-to-walk now
+  runs on the right button (left stays free for UI, the context menu
+  is suppressed on the canvas), and the remaining path draws as a
+  faint polyline with a ring on the goal tile. The indicator shrinks
+  from the head as waypoints are consumed, is cleared by keyboard
+  input, and redraws only on path changes (no per-frame cost).
+
+### Changed
+
+- Wheel zoom (issues #2): a fixed 1.1× per wheel event made
+  intermediate scales unreachable at high scroll speeds and felt
+  coarse on trackpads. The target multiplier now follows the actual
+  scroll delta (one classic notch ≈ the old 1.1× step, micro-deltas
+  zoom finely; `deltaMode` normalized across pixels/lines/pages) and
+  the easing is slower (K 12 → 9) for a workadventu.re-like approach.
+- The dependency line moved within its pins: the crates.io tree picks
+  up combine 4.6.10, hyper 1.13.1, rcgen 0.14.12, schannel 0.1.31 and
+  simd_cesu8 1.2.1, and the client picks up typescript-eslint 8.75.0
+  and vite 8.4.2. TypeScript stays at 6.0.3 — the newest 6.x;
+  typescript-eslint 8.75 still pins typescript <6.1.0, so 7.0.2 is out
+  of reach for now — and the @moq/* client packages stay on theirs:
+  0.22.x is the lite-03…07 wire redesign, and the server speaks the
+  0.3.x wire through the moq-net fork, so the two sides must bump
+  together. The forks were re-verified: moq-net 0.3.24 is still the
+  newest 0.3.x release and the 0.22.1 changelog still carries no
+  ANNOUNCE_INIT/`live` fix (and the new `Server` builder replaces the
+  `web-transport-trait` accept the SFU bridges to — a transport
+  rewrite, not a fork update), h3-quinn master still carries the panic
+  fix but crates.io is still at 0.0.10, and the @moq/watch /
+  @moq/publish postinstall patches re-apply cleanly. CI runtimes are
+  already current (node 26, rust 1.100.1). One over-long assert in
+  campfire-protocol that had drifted under the pinned rustfmt is
+  reflowed (main was red on fmt).
+
+### Fixed
+
+- The avatars others see in a call (the server half of the tile icon
+  above): the call roster (`call_start` / catch-up `UserBrief`s)
+  deliberately dropped the avatar fields — "the call tracks only
+  presence, not the avatar" — and with every field absent each remote
+  tile fell back to the name-derived look and id-hashed color. Every
+  user's own local tile looked right; the avatar shown *to* others
+  was wrong. Call participants now store the user's avatar from the
+  room roster at join time, and `participant_list()` emits it.
+- Silent zone on room re-entry (issues #1): a reload re-join restores
+  the parked position, which may already sit inside a silentZone, but
+  the zone's dnd transition was only edge-triggered from the game
+  loop, so a standing avatar never tripped it and the user sat green
+  in the zone. The zone is now evaluated once at hello, after every
+  snapshot application (the transition is extracted into
+  `applySilentZone`, called from `onHello` and the tick alike).
+- Tile seams (issues #5): the 2× map bake went through
+  `renderer.generateTexture`, which re-rasterises the per-tile sprite
+  quads at the 2× transform and leaks a blended texel row across every
+  tile boundary (a ~25% mix of the two tiles) — a thin 1px line
+  between tiles. The bake now draws each tile into an exact integer 2×
+  rectangle on a 2D canvas with nearest scaling: pixel-exact (0 bad
+  texels out of 4.1M on the island map vs ~120k on the GPU bake) with
+  the lines gone at every zoom, DPR and fractional camera position.
+  Verified against the real `createWorld` in headless Chrome across 64
+  DPR/zoom/camera configurations.
+
 ## [0.0.35] — 2026-12-07
 
 The locked-bubble release: any participant can close a proximity
