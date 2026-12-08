@@ -1,6 +1,6 @@
 // PixiJS world: tile map, avatars, camera.
 
-import { Application, Assets, Container, Graphics, Rectangle, Sprite, Texture } from "pixi.js";
+import { Application, Assets, CanvasSource, Container, Graphics, Sprite, Texture } from "pixi.js";
 
 import type { MapData, TilesetRef, Zone } from "./mapdata";
 import { AvatarManager, AvatarView } from "./avatars";
@@ -108,47 +108,6 @@ export async function createWorld(
     }),
   );
 
-  // One sprite per non-empty cell, layers in draw order.
-  const tiles = new Container();
-  const ts = map.tileSize;
-  for (const layer of map.draw) {
-    for (let y = 0; y < map.height; y++) {
-      for (let x = 0; x < map.width; x++) {
-        const raw = layer.data[y * map.width + x]!;
-        const gid = raw & GID_MASK;
-        if (gid === 0) continue;
-        const hit = tilesetFor(gid);
-        const texture = hit && textures.get(hit.ts.image);
-        if (!hit || !texture) continue;
-        const { ts: set, local } = hit;
-        const sx = set.margin ?? 0;
-        const sy = set.margin ?? 0;
-        const frame = new Rectangle(
-          sx + (local % set.columns) * (set.tilewidth + (set.spacing ?? 0)),
-          sy + Math.floor(local / set.columns) * (set.tileheight + (set.spacing ?? 0)),
-          set.tilewidth,
-          set.tileheight,
-        );
-        const sprite = new Sprite({ texture: new Texture({ source: texture.source, frame }) });
-        sprite.x = x * ts;
-        sprite.y = y * ts;
-        // Tiled flip bits mirror the tile within its own cell. A negative
-        // scale alone mirrors around the sprite's top-left anchor, which
-        // displaces the tile one cell left/up; anchoring the flipped axis at
-        // the cell's far edge keeps the quad inside the cell.
-        if (raw & FLIP_H) {
-          sprite.anchor.x = 1;
-          sprite.scale.x = -1;
-        }
-        if (raw & FLIP_V) {
-          sprite.anchor.y = 1;
-          sprite.scale.y = -1;
-        }
-        tiles.addChild(sprite);
-      }
-    }
-  }
-  world.addChild(tiles);
   // The tile layer is static (tiles are never added, moved or flipped at
   // runtime): bake it into one texture. Per-tile sprite quads leave
   // sub-pixel seams (dark lines between tiles) whenever the camera sits at
@@ -159,19 +118,68 @@ export async function createWorld(
   // Baked at 2× (client feedback: zooming in blurs the map): the texture
   // then holds 2 px per source px, so zoom 2 is 1:1 and zoom 3 only
   // upscales 1.5×. The maps are small (office is 40×30 tiles = a
-  // 2560×1920 2× bake ≈ 20 MB GPU), so the headroom is cheap. `updateZoom`
+  // 2560×1920 2× bake ≈ 20 MB), so the headroom is cheap. `updateZoom`
   // picks the filter: nearest at zoom ≥ 1 keeps the pixel-art blocks hard,
   // linear below 1 where downsampling would alias.
+  //
+  // The bake is drawn with a 2D canvas, not renderer.generateTexture
+  // (issues #5): GPU-rasterising the per-tile sprite quads at the 2×
+  // transform leaked a blended texel row across each tile boundary — the
+  // thin line between tiles. Canvas 2D draws every tile into an exact
+  // integer 2× rectangle (nearest-neighbour), so the bake is pixel-exact.
   const tileBakeResolution = 2;
-  const tileIndex = world.getChildIndex(tiles);
-  world.removeChild(tiles);
-  const baked = app.renderer.generateTexture({
-    target: tiles,
-    resolution: tileBakeResolution,
-  });
-  const tileSprite = new Sprite(baked);
-  world.addChildAt(tileSprite, tileIndex);
-  tiles.destroy({ children: true });
+  const ts = map.tileSize;
+  const tileCanvas = document.createElement("canvas");
+  tileCanvas.width = map.width * ts * tileBakeResolution;
+  tileCanvas.height = map.height * ts * tileBakeResolution;
+  const tileCtx = tileCanvas.getContext("2d")!;
+  tileCtx.imageSmoothingEnabled = false;
+  // One drawImage per non-empty cell, layers in draw order (last wins),
+  // each into its exact-integer 2× destination rect.
+  for (const layer of map.draw) {
+    for (let y = 0; y < map.height; y++) {
+      for (let x = 0; x < map.width; x++) {
+        const raw = layer.data[y * map.width + x]!;
+        const gid = raw & GID_MASK;
+        if (gid === 0) continue;
+        const hit = tilesetFor(gid);
+        const texture = hit && textures.get(hit.ts.image);
+        if (!hit || !texture) continue;
+        const { ts: set, local } = hit;
+        const sx = (set.margin ?? 0) + (local % set.columns) * (set.tilewidth + (set.spacing ?? 0));
+        const sy = (set.margin ?? 0) + Math.floor(local / set.columns) * (set.tileheight + (set.spacing ?? 0));
+        tileCtx.save();
+        tileCtx.translate(x * ts * tileBakeResolution, y * ts * tileBakeResolution);
+        // Tiled flip bits mirror the tile within its own cell: translate to
+        // the cell, then mirror around the cell's far edge on the flipped
+        // axis so the tile stays inside the cell.
+        if (raw & FLIP_H) {
+          tileCtx.translate(ts * tileBakeResolution, 0);
+          tileCtx.scale(-1, 1);
+        }
+        if (raw & FLIP_V) {
+          tileCtx.translate(0, ts * tileBakeResolution);
+          tileCtx.scale(1, -1);
+        }
+        tileCtx.drawImage(
+          texture.source.resource as CanvasImageSource,
+          sx,
+          sy,
+          set.tilewidth,
+          set.tileheight,
+          0,
+          0,
+          ts * tileBakeResolution,
+          ts * tileBakeResolution,
+        );
+        tileCtx.restore();
+      }
+    }
+  }
+  const tileSprite = new Sprite(new Texture(new CanvasSource({ resource: tileCanvas })));
+  // First child: the tile floor sits under the zones, walk path, bubble and
+  // avatars that are added below.
+  world.addChild(tileSprite);
 
   const bubble = new Graphics();
   world.addChild(bubble);
