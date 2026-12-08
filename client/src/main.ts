@@ -158,11 +158,13 @@ async function main(): Promise<void> {
     world.local.setLook(identity.look);
     world.markDirty(); // sprite rebuilds; the ticker is off
   }
-  // Click-to-walk (README roadmap "Map enhancements"): a click on the canvas
-  // pathfinds to the clicked tile (unreachable → ignored).
+  // Click-to-walk (README roadmap "Map enhancements", issues #4): a
+  // right-click on the canvas pathfinds to the clicked tile (unreachable
+  // → ignored); the indicator shows the remaining path + goal.
   world.onClick.cb = (tx, ty) => {
     const path = findPath(map, x, y, tx, ty);
-    if (path) walkPath = path;
+    walkPath = path ?? [];
+    world.setWalkPath(path);
   };
 
   // Local state, owned by the game loop below.
@@ -624,7 +626,8 @@ async function main(): Promise<void> {
 
     const v = desiredVelocity(dt);
     if (v.moving) {
-      walkPath = []; // keyboard input cancels click-to-walk
+      if (walkPath.length > 0) world.setWalkPath(null);
+      walkPath = []; // keyboard input cancels click-to-walk (clears the indicator)
       moving = true;
       // Face the dominant axis.
       dir =
@@ -649,7 +652,12 @@ async function main(): Promise<void> {
       const d = Math.hypot(dx, dy);
       if (d < 0.05) {
         walkPath.shift();
-        if (walkPath.length === 0) moving = false; // the path is done
+        if (walkPath.length === 0) {
+          moving = false; // the path is done
+          world.setWalkPath(null); // and the indicator with it
+        } else {
+          world.setWalkPath(walkPath); // the line shrinks from the head
+        }
       } else {
         const speed = keys.run ? 12 : 6;
         const step = Math.min(speed * dt, d);

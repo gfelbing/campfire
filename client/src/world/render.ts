@@ -21,9 +21,12 @@ export interface World {
   avatars: Container;
   local: AvatarView;
   manager: AvatarManager;
-  /** Click-to-walk callback (README roadmap "Map enhancements"): set to
+    /** Click-to-walk callback (README roadmap "Map enhancements"): set to
    *  receive the clicked tile coordinates; unset to ignore clicks. */
   onClick: { cb: ((x: number, y: number) => void) | null };
+  /** Click-to-walk indicator (issues #4): draw the remaining path and
+   *  goal marker; empty/null clears it. Redraws and dirties the scene. */
+  setWalkPath: (pts: Array<[number, number]> | null) => void;
   /** Flag the scene as changed (on-demand rendering, below). The game loop
    *  calls this every frame anything moved (local avatar, remote
    *  interpolation, camera, zoom, bubble) and event-driven state changes
@@ -192,6 +195,32 @@ export async function createWorld(
   }
   world.addChild(zones);
 
+  // Click-to-walk indicator (issues #4): the remaining path as a faint
+  // polyline, the goal tile as a ring, drawn between the zone overlay and
+  // the avatars (under the walker). Redrawn only when the path changes:
+  // the game loop consumes one waypoint per tile and calls setWalkPath
+  // each time (the walking frames already dirty the scene).
+  const walkPathG = new Graphics();
+  world.addChild(walkPathG);
+  const setWalkPath = (pts: Array<[number, number]> | null): void => {
+    const path = pts ?? [];
+    walkPathG.clear();
+    if (path.length > 0) {
+      const width = Math.max(2, ts * 0.12);
+      if (path.length > 1) {
+        const [fx, fy] = path[0]!;
+        let g = walkPathG.moveTo(fx * ts, fy * ts);
+        for (let i = 1; i < path.length; i++) {
+          g = g.lineTo(path[i]![0] * ts, path[i]![1] * ts);
+        }
+        g.stroke({ width, color: 0xb9c2d6, alpha: 0.45, cap: "round", join: "round" });
+      }
+      const [gx, gy] = path[path.length - 1]!;
+      walkPathG.circle(gx * ts, gy * ts, ts * 0.3).stroke({ width, color: 0xb9c2d6, alpha: 0.6 });
+    }
+    markDirty();
+  };
+
   const avatars = new Container();
   world.addChild(avatars);
 
@@ -244,13 +273,14 @@ export async function createWorld(
   app.canvas.addEventListener("wheel", onWheel, { passive: false });
   setTileFilter(world.scale.x);
 
-  // Click-to-walk (README roadmap "Map enhancements"): the callback returns
-  // the clicked tile coordinates (world-space), or null for a miss. Only
-  // the left button walks (a stray right-click during keyboard walking
-  // must not leave a walk path running after the keys are released).
+  // Click-to-walk (README roadmap "Map enhancements", issues #4): the
+  // callback returns the clicked tile coordinates (world-space), or null
+  // for a miss. The RIGHT button walks — the left stays free for UI — and
+  // the browser's context menu is suppressed on the canvas.
   const onClick: { cb: ((x: number, y: number) => void) | null } = { cb: null };
+  app.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   app.canvas.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 2) return;
     if (!onClick.cb) return;
     // Screen → world: the world container's position + scale.
     const rect = app.canvas.getBoundingClientRect();
@@ -270,6 +300,7 @@ export async function createWorld(
     local,
     manager: new AvatarManager(avatars),
     onClick,
+    setWalkPath,
     markDirty,
     renderIfDirty,
     updateZoom,

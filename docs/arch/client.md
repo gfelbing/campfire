@@ -49,8 +49,10 @@ GPU redraws.
   alpha-stack into the sprite. Users who never picked (or old clients)
   get a stable look derived from a hash of their room-visible name. A
   plain circle renders until the sheets load, or if they fail.
-- **Click-to-walk**: a click routes the avatar along the shortest walkable
-  path (BFS over the collision grid); keyboard input cancels.
+- **Click-to-walk**: a right-click routes the avatar along the shortest
+  walkable path (BFS over the collision grid); the remaining path draws
+  as a faint polyline with a ring on the goal tile, and keyboard input
+  cancels (clearing the indicator).
 - **Zoom**: scroll-wheel scaling of the map canvas (0.5–3×), eased
   exponentially toward the wheel's target so zooming is smooth instead of
   stepped (`world/zoom.ts`); the camera keeps the local avatar centered.
