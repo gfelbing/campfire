@@ -5,7 +5,7 @@ import { Application, Assets, Container, Graphics, Rectangle, Sprite, Texture } 
 import type { MapData, TilesetRef, Zone } from "./mapdata";
 import { AvatarManager, AvatarView } from "./avatars";
 import { loadAvatarSheets, type Look } from "./characters";
-import { clampZoom, zoomStep } from "./zoom";
+import { zoomFromDelta, zoomStep } from "./zoom";
 
 /** Tiled stores flip flags in the GID's high bits (no diagonal support yet). */
 const GID_MASK = 0x1fffffff;
@@ -227,7 +227,16 @@ export async function createWorld(
   };
   const onWheel = (e: WheelEvent): void => {
     e.preventDefault();
-    zoomTarget = clampZoom(zoomTarget * (e.deltaY < 0 ? 1.1 : 1 / 1.1));
+    // The multiplier follows the actual scroll delta (issues #2), not its
+    // sign: trackpad micro-deltas zoom finely, a fast flick travels the
+    // range. deltaMode: 0 = pixels, 1 = lines (~16 px), 2 = pages.
+    const px =
+      e.deltaMode === 1
+        ? e.deltaY * 16
+        : e.deltaMode === 2
+          ? e.deltaY * window.innerHeight
+          : e.deltaY;
+    zoomTarget = zoomFromDelta(zoomTarget, px);
     // The first eased frame lands in this tick's updateZoom; nothing else
     // needs to know — but keep the target clamped even if it can't move
     // the scale yet (e.g. the tab was hidden and dt was clamped).

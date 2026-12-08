@@ -5,14 +5,28 @@
 /** Zoom range (render.ts wheel handler + camera). */
 export const MIN_ZOOM = 0.5;
 export const MAX_ZOOM = 3;
-/** Approach speed: the scale covers (1 - e^-K) of the gap per second. */
-const K = 12;
+/** Approach speed: the scale covers (1 - e^-K) of the gap per second.
+ *  9 (issues #2): the old 12 converged too fast to feel smooth next to
+ *  workadventu.re — slower easing leaves room to see intermediate scales. */
+const K = 9;
 /** Snap threshold: within this of the target, land on it exactly. */
 const EPS = 0.001;
+/** Wheel sensitivity (issues #2): one classic notch (~100 px of scroll
+ *  delta) maps to ≈ the old fixed 1.1× step. */
+const WHEEL_ZOOM_PER_PX = Math.log(1.1) / 100;
 
 /** Clamp a scale into the zoom range. */
 export function clampZoom(z: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z));
+}
+
+/** Apply a wheel scroll delta (pixels, down = positive) to a target
+ *  scale (issues #2): the multiplier follows the delta, so trackpad
+ *  micro-scrolls zoom in fine increments and fast flicks travel the
+ *  range instead of jumping 1.1× per event — intermediate scales
+ *  become reachable. */
+export function zoomFromDelta(current: number, deltaYPx: number): number {
+  return clampZoom(current * Math.exp(-deltaYPx * WHEEL_ZOOM_PER_PX));
 }
 
 /** One smoothing step toward `target` for `dtMs` milliseconds: exponential

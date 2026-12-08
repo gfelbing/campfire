@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { clampZoom, MAX_ZOOM, MIN_ZOOM, zoomStep } from "./zoom";
+import { clampZoom, MAX_ZOOM, MIN_ZOOM, zoomFromDelta, zoomStep } from "./zoom";
 
 describe("clampZoom", () => {
   it("keeps in-range values", () => {
@@ -11,6 +11,34 @@ describe("clampZoom", () => {
   it("clamps to the zoom range", () => {
     expect(clampZoom(0.1)).toBe(MIN_ZOOM);
     expect(clampZoom(5)).toBe(MAX_ZOOM);
+  });
+});
+
+describe("zoomFromDelta", () => {
+  it("maps one classic notch (~100 px) to ≈ the old 1.1× step", () => {
+    expect(zoomFromDelta(1, 100)).toBeCloseTo(1 / 1.1, 5);
+    expect(zoomFromDelta(1, -100)).toBeCloseTo(1.1, 5);
+  });
+
+  it("follows the delta: small trackpad deltas zoom finely", () => {
+    // ~1 px of trackpad scroll is far less than one notch.
+    const step = zoomFromDelta(1, 1);
+    expect(step).toBeLessThan(1);
+    expect(step).toBeGreaterThan(0.999);
+  });
+
+  it("zooms in for negative deltas (scroll up), out for positive (scroll down)", () => {
+    expect(zoomFromDelta(1, -10)).toBeGreaterThan(1);
+    expect(zoomFromDelta(1, 10)).toBeLessThan(1);
+  });
+
+  it("round-trips: equal deltas in both directions return to the start", () => {
+    expect(zoomFromDelta(zoomFromDelta(1.5, 123), -123)).toBeCloseTo(1.5, 10);
+  });
+
+  it("clamps to the zoom range", () => {
+    expect(zoomFromDelta(MAX_ZOOM, -10000)).toBe(MAX_ZOOM);
+    expect(zoomFromDelta(MIN_ZOOM, 10000)).toBe(MIN_ZOOM);
   });
 });
 
