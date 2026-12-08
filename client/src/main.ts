@@ -467,10 +467,14 @@ async function main(): Promise<void> {
       },
     },
   );
-  const callUI = createCallUI(ui, {
-    onHangup: () => manager.hangup(),
-    onToggleLock: () => manager.toggleLock(),
-  });
+  const callUI = createCallUI(
+    ui,
+    {
+      onHangup: () => manager.hangup(),
+      onToggleLock: () => manager.toggleLock(),
+    },
+    { name: identity.name, color: identity.color, look: identity.look },
+  );
   const manager = new CallManager(conn, {
     onPhase: (ph) => {
       callUI.setPhase(ph);

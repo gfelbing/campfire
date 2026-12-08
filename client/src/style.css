@@ -1186,6 +1186,35 @@ a.about-repo:hover {
   outline-offset: -3px;
 }
 
+/* camera off: the user's profile icon (their character cell, hair tinted
+   with their color) stands in for the black video, centered where the
+   stream would be; the 32px art upscales crisp. The info bar and the
+   badges stay on top (they come later in the DOM). */
+.theater-tile .tile-avatar {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+.theater-tile .tile-avatar canvas {
+  width: auto;
+  height: 62%;
+  object-fit: contain;
+  image-rendering: pixelated;
+}
+/* the sheets-not-loaded fallback: a colored initial circle, like the
+   profile button's. */
+.theater-tile .tile-avatar .avatar-fallback {
+  width: 42%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 1.3rem;
+  color: #fff;
+}
+
 .theater-tile-info {
   position: absolute;
   left: 4px;

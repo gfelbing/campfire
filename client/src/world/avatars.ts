@@ -292,7 +292,7 @@ function parseColor(color: string): number | null {
 /** The avatar's look: the user's chosen one (rosters carry it) when
  *  present, else a stable hash of their name (the id is random per
  *  session). */
-function lookOf(user: { name: string; skin?: number; top?: number; mid?: number; bottom?: number }): Look {
+export function lookOf(user: { name: string; skin?: number; top?: number; mid?: number; bottom?: number }): Look {
   return normalizeLook(
     { skin: user.skin, top: user.top, mid: user.mid, bottom: user.bottom },
     deriveLook(user.name),
@@ -301,7 +301,7 @@ function lookOf(user: { name: string; skin?: number; top?: number; mid?: number;
 
 /** The avatar's color: the user's chosen one (sent in the rosters) when
  *  present and valid, else a stable hash of their id. */
-function colorOf(user: { id: string; color?: string }): number {
+export function colorOf(user: { id: string; color?: string }): number {
   const parsed = user.color !== undefined ? parseColor(user.color) : null;
   return parsed ?? colorFor(user.id);
 }

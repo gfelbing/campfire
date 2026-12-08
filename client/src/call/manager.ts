@@ -73,6 +73,13 @@ export interface PeerView {
   videoOn: boolean;
   /** Presence from `call_screen`: the peer is sharing their screen. */
   screenOn: boolean;
+  /** The peer's avatar identity (the call roster's `UserBrief`); the
+   *  camera-off tile renders their profile icon instead of black. */
+  color?: string;
+  skin?: number;
+  mid?: number;
+  bottom?: number;
+  top?: number;
   /** Transport RTT (ms) of our signaling connection, or `null` when
    *  unsupported (SSE fallback, or no `WebTransport.getStats()`). Same
    *  value on every tile — it is our connection's RTT, a proxy for the
@@ -1115,6 +1122,11 @@ export class CallManager {
           videoOn: pres.video,
           screenOn: pres.screen,
           rtt: this.rtt,
+          color: u.color,
+          skin: u.skin,
+          mid: u.mid,
+          bottom: u.bottom,
+          top: u.top,
         };
       });
     this.hooks.onPeers(views);

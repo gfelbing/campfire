@@ -13,6 +13,8 @@
 import type { CallPhase, DownlinkState, PeerView } from "./manager";
 import { iconNode } from "../ui/pixicons";
 import { SpeakingPulse } from "./speaking";
+import { IDLE_FRAME, parseColor, previewCell, type Look } from "../world/characters";
+import { colorOf, lookOf } from "../world/avatars";
 
 export interface CallUiActions {
   onHangup(): void;
@@ -48,6 +50,12 @@ interface Tile {
   el: HTMLElement;
   /** The downlink's paint target (a `<canvas>`), once wired. */
   media: HTMLCanvasElement | null;
+  /** The camera-off placeholder: the user's profile icon, centered where
+   *  the video would be (a black tile is just dead space). */
+  avatarEl: HTMLElement;
+  /** Identity key the avatar in `avatarEl` was rendered for (the
+   *  1 Hz pushes re-render it only when the identity actually changed). */
+  avatarKey: string;
   nameEl: HTMLElement;
   stateEl: HTMLElement;
   speaking: SpeakingPulse;
@@ -143,7 +151,28 @@ function drawSpark(t: Tile): void {
   draw(a, SPARK_AUDIO_COLOR, bandH + 1);
 }
 
-export function createCallUI(container: HTMLElement, actions: CallUiActions): CallUI {
+/** Render the profile icon — the user's character cell (the same
+ *  composite the map avatars and the profile button use, hair tinted
+ *  with their color) — into `el`; a colored initial circle while the
+ *  character sheets are missing. */
+function fillAvatar(el: HTMLElement, look: Look, tint: number, name: string): void {
+  const cell = previewCell(look, IDLE_FRAME, undefined, tint);
+  if (cell) {
+    el.replaceChildren(cell);
+    return;
+  }
+  const c = document.createElement("div");
+  c.className = "avatar-fallback";
+  c.style.background = `#${(tint & 0xffffff).toString(16).padStart(6, "0")}`;
+  c.textContent = name.trim().charAt(0).toUpperCase() || "?";
+  el.replaceChildren(c);
+}
+
+export function createCallUI(
+  container: HTMLElement,
+  actions: CallUiActions,
+  local: { name: string; color: string; look: Look },
+): CallUI {
   const root = document.createElement("div");
   root.className = "theater hidden";
   root.innerHTML = `
@@ -161,6 +190,7 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
           <div class="theater-tile-info"><span class="tile-name">you · screen</span></div>
         </div>
         <div class="theater-tile local"><video class="theater-pip" autoplay playsinline muted></video>
+          <div class="tile-avatar local-avatar hidden"></div>
           <div class="theater-tile-info"><span class="tile-name">you</span></div></div>
       </div>
     </div>
@@ -181,6 +211,15 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
   // focusable (the focus overlay exists for remote stream canvases).
   const localScreenTile = root.querySelector<HTMLElement>(".theater-tile.local-screen")!;
   const localScreenPip = localScreenTile.querySelector<HTMLVideoElement>(".theater-pip")!;
+  const localAvatar = localTile.querySelector<HTMLElement>(".local-avatar")!;
+  // The local profile icon (revealed while our camera is off); the
+  // character sheets are already loaded here (createWorld preloaded them).
+  fillAvatar(
+    localAvatar,
+    local.look,
+    parseColor(local.color) ?? 0xffffff,
+    local.name,
+  );
 
   // Local and remote levels share the same hysteresis; sampling itself
   // lives in the manager's existing mic graph, not a UI AudioContext.
@@ -216,6 +255,7 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
     const el = document.createElement("div");
     el.className = `theater-tile${screen ? " screen" : ""}`;
     el.innerHTML = `
+      <div class="tile-avatar hidden"></div>
       <div class="theater-tile-info"><span class="tile-name"></span><span class="tile-state"></span><canvas class="tile-spark" width="${SPARK_W}" height="${SPARK_H}"></canvas><span class="tile-latency hidden"><span class="tile-lat-v"></span>/<span class="tile-lat-a"></span><span class="tile-lat-extra"></span></span></div>
       <span class="call-badge tile-mute hidden" title="microphone muted"></span>
       <span class="call-badge tile-cam hidden" title="camera off"></span>
@@ -233,6 +273,8 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
       spark: el.querySelector<HTMLCanvasElement>(".tile-spark"),
       sparkVideo: [],
       sparkAudio: [],
+      avatarEl: el.querySelector<HTMLElement>(".tile-avatar")!,
+      avatarKey: "",
       muteEl: el.querySelector<HTMLElement>(".tile-mute")!,
       camEl: el.querySelector<HTMLElement>(".tile-cam")!,
       screenEl: el.querySelector<HTMLElement>(".tile-screen")!,
@@ -254,7 +296,7 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
     return tile;
   }
 
-  function updateTile(t: Tile, name: string, state: DownlinkState, canvas: HTMLCanvasElement | null, audioOn: boolean, videoOn: boolean, delayVideo: number, delayAudio: number, rtt: number | null, width = 0, height = 0): void {
+  function updateTile(t: Tile, name: string, state: DownlinkState, canvas: HTMLCanvasElement | null, audioOn: boolean, videoOn: boolean, delayVideo: number, delayAudio: number, rtt: number | null, width = 0, height = 0, identityKey = "", look: Look | null = null, tint = 0): void {
     const label = t.key.endsWith(":scr") ? `${name} · screen` : name;
     // 1 Hz roster pushes: only touch the DOM when the text changed.
     if (t.nameEl.textContent !== label) t.nameEl.textContent = label;
@@ -302,8 +344,14 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
     t.muteEl.classList.toggle("hidden", audioOn);
     t.camEl.classList.toggle("hidden", videoOn);
     // Camera off (issues.md #3): the canvas keeps the last decoded frame;
-    // hide it so the stale image does not show to others' viewers.
+    // hide it so the stale image does not show to others' viewers, and
+    // show the user's profile icon in the freed space instead of black.
     t.media?.classList.toggle("hidden", !videoOn);
+    if (look !== null && identityKey !== t.avatarKey) {
+      t.avatarKey = identityKey;
+      fillAvatar(t.avatarEl, look, tint, name);
+    }
+    t.avatarEl.classList.toggle("hidden", videoOn);
     // The downlink's canvas is the paint target; move it in when it first
     // appears (rebuilding it would restart the decode pipeline).
     if (canvas !== t.media) {
@@ -410,11 +458,15 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
     },
     setLocalVideo(on) {
       pip.classList.toggle("hidden", !on);
+      localAvatar.classList.toggle("hidden", on);
     },
     setPeers(peers) {
       // One view per stream slot: camera always, screen when present.
       interface View {
+        /** Tile key: `<peerId>:cam` or `<peerId>:scr`. */
         key: string;
+        /** The peer id (the avatar color fallback hashes it, like the map avatars). */
+        id: string;
         name: string;
         screen: boolean;
         canvas: HTMLCanvasElement | null;
@@ -429,6 +481,13 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
          *  screen tile reads the screen canvas' size, not the camera's. */
         width: number;
         height: number;
+        /** The user's avatar identity (the peer view's `UserBrief`
+         *  fields), for the camera-off profile icon. */
+        color?: string;
+        skin?: number;
+        mid?: number;
+        bottom?: number;
+        top?: number;
       }
       const views: View[] = [];
       for (const p of peers) {
@@ -438,6 +497,7 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
         if (p.screen) {
           views.push({
             key: `${p.id}:scr`,
+            id: p.id,
             name: p.name,
             screen: true,
             canvas: p.screen,
@@ -449,10 +509,16 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
             videoOn: true,
             width: p.screenWidth,
             height: p.screenHeight,
+            color: p.color,
+            skin: p.skin,
+            mid: p.mid,
+            bottom: p.bottom,
+            top: p.top,
           });
         }
         views.push({
           key: `${p.id}:cam`,
+          id: p.id,
           name: p.name,
           screen: false,
           canvas: p.camera,
@@ -464,6 +530,11 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
           videoOn: p.videoOn,
           width: p.width,
           height: p.height,
+          color: p.color,
+          skin: p.skin,
+          mid: p.mid,
+          bottom: p.bottom,
+          top: p.top,
         });
       }
       const seen = new Set<string>();
@@ -474,7 +545,13 @@ export function createCallUI(container: HTMLElement, actions: CallUiActions): Ca
           t = makeTile(v.key, v.name, v.screen);
           tiles.set(v.key, t);
         }
-        updateTile(t, v.name, v.state, v.canvas, v.audioOn, v.videoOn, v.delayVideo, v.delayAudio, v.rtt, v.width, v.height);
+        // The profile icon's identity (the character is fixed at join,
+        // so this key rarely changes); the look/color fallbacks match the
+        // map avatars exactly (chosen rows, else name/id hash).
+        const look = lookOf(v);
+        const tint = colorOf(v);
+        const identityKey = [v.name, v.color, v.skin, v.mid, v.bottom, v.top].join("|");
+        updateTile(t, v.name, v.state, v.canvas, v.audioOn, v.videoOn, v.delayVideo, v.delayAudio, v.rtt, v.width, v.height, identityKey, look, tint);
       }
       for (const [key, t] of tiles) {
         if (!seen.has(key)) {
