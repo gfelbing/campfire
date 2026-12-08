@@ -530,7 +530,13 @@ mod tests {
         // Pre-split clients send `away`; it reads as `busy` (issues #3), so
         // an old client never looks offline or unknown.
         let srv: ServerMsg = from_line(r#"{"t":"status","id":"u_1","status":"away"}"#).unwrap();
-        assert_eq!(srv, ServerMsg::Status { id: "u_1".into(), status: Status::Busy });
+        assert_eq!(
+            srv,
+            ServerMsg::Status {
+                id: "u_1".into(),
+                status: Status::Busy
+            }
+        );
     }
 
     #[test]

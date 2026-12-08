@@ -61,12 +61,17 @@ With both arms identical the upstream fallback constant
 `MAX_SAFE_AGE_MS` became dead code; it is removed (its doc comment
 lives on in the rewritten `serving_max_age` doc).
 
-## Freshness (2026-12-07)
+## Freshness (2026-12-08)
 
-0.3.24 remains the newest crates.io release of the 0.3.x line, and it
-includes none of the patches above, so the fork stands as vendored.
-Upstream has since published 0.22.0 — the breaking redesign of the lite
-wire (lite-05/06/07; the crate moved from `crates/moq-net` to `rs/moq-net`
-in the repo restructure); migrating the SFU off the 0.3.x wire is a
+0.3.24 remains the newest release of the 0.3.x line, and it includes
+none of the patches above, so the fork stands as vendored. The 0.22.x
+line (0.22.0 2026-12-06, 0.22.1 2026-12-08) is the breaking redesign
+of the lite wire (lite-03…07; the crate moved from `crates/moq-net`
+to `rs/moq-net` in the repo restructure) and carries none of the
+patches: the 0.22.1 changelog still has no ANNOUNCE_INIT/`live`
+entry, and its `Server` is a builder driven by the new kio-based
+`driver::Transport` (the `web-transport-trait` accept that
+`moq/h3wt.rs` bridges to is gone; features now opt in via `async`),
+so re-vendoring means rewriting the SFU's transport layer — a
 separate project, not a fork update. Re-check the 0.3.x release line
 before the next bump.
