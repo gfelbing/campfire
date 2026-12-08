@@ -951,7 +951,7 @@ impl World {
                 .participants
                 .get_mut(from)
                 .ok_or(ErrorCode::CallNotAllowed)?;
-            flags.1.screen = on;
+            flags.flags.screen = on;
         }
         let call = entry
             .calls
@@ -992,8 +992,8 @@ impl World {
                 .participants
                 .get_mut(from)
                 .ok_or(ErrorCode::CallNotAllowed)?;
-            let screen = flags.1.screen;
-            flags.1 = call::ParticipantFlags {
+            let screen = flags.flags.screen;
+            flags.flags = call::ParticipantFlags {
                 audio,
                 video,
                 screen,
@@ -1327,7 +1327,7 @@ fn create_zone_call(
                     .users
                     .iter()
                     .filter(|(uid, _)| inside.contains(uid))
-                    .map(|(uid, m)| (uid.clone(), m.name.clone())),
+                    .map(|(uid, m)| (uid.clone(), m.name.clone(), m.avatar.clone())),
             );
             let call = call::Call {
                 zone: Some(jitsi.clone()),
@@ -1430,7 +1430,7 @@ fn create_proximity_call(
                             .users
                             .iter()
                             .filter(|(uid, _)| uid.as_str() == a.0 || uid.as_str() == b.0)
-                            .map(|(uid, m)| (uid.clone(), m.name.clone())),
+                            .map(|(uid, m)| (uid.clone(), m.name.clone(), m.avatar.clone())),
                     )
                 };
                 broadcast_call_start(world, room, entry, &call);
@@ -1486,19 +1486,21 @@ fn bubble_joins(world: &World, room: &str, entry: &mut Room, map: Option<&campfi
             }
         }
         if let Some((_, joiner)) = best {
-            let name = entry.users[&joiner].name.clone();
+            let joiner_name = entry.users[&joiner].name.clone();
+            let joiner_avatar = entry.users[&joiner].avatar.clone();
             {
                 let call = &mut entry.calls[ci];
                 call.participants.insert(
                     joiner.clone(),
-                    (
-                        name,
-                        call::ParticipantFlags {
+                    call::Participant {
+                        name: joiner_name,
+                        avatar: joiner_avatar,
+                        flags: call::ParticipantFlags {
                             audio: true,
                             video: true,
                             screen: false,
                         },
-                    ),
+                    },
                 );
             }
             let c = &entry.calls[ci];
