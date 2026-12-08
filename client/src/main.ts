@@ -276,6 +276,15 @@ async function main(): Promise<void> {
       sidebar.setUserCount(roster.size);
       manager.setSelfId(h.you);
       presence.setUsers(h.users, new Set(h.call.map((u) => u.id)));
+      // issues.md #1: a reload re-join restores the parked position
+      // (docs/arch/protocol.md), which may already sit inside a
+      // silentZone — evaluate the zone on entry, not only on the
+      // movement edge (a standing avatar never moves, so the per-tick
+      // edge would never fire and the user sat green in the zone). Last
+      // on purpose: every snapshot application above (local status,
+      // presence rows) reverts to the re-join's `online`, and the zone
+      // owns the status while we stand in it.
+      applySilentZone(map.zones.some((z) => z.silent && zoneContains(z, x, y)));
       // Reconnect-with-token (docs/arch/protocol.md): `hello.call` is the authoritative
       // roster of the call we were in (if it survived our drop). Zone
       // catch-up `call_start`s (sent right after) refine the zone key.
@@ -582,6 +591,24 @@ async function main(): Promise<void> {
   let silentDnd = false;
   let inSilentZone = false;
   let prevSilentStatus: OwnStatus | null = null;
+  /** Edge-triggered silent-zone transition: dnd while inside, restore the
+   *  incoming status on exit. Called from the game loop each tick AND once
+   *  at `hello` (issues.md #1): the restored position may already be inside
+   *  a zone, where no movement edge would ever fire. */
+  const applySilentZone = (nowSilent: boolean): void => {
+    if (nowSilent === inSilentZone) return;
+    inSilentZone = nowSilent;
+    if (nowSilent && header.status() !== "dnd") {
+      prevSilentStatus = header.status();
+      silentDnd = true;
+      header.setStatus("dnd");
+    } else if (!nowSilent && silentDnd) {
+      silentDnd = false;
+      const restore = prevSilentStatus;
+      prevSilentStatus = null;
+      if (restore !== null && header.status() === "dnd") header.setStatus(restore);
+    }
+  };
 
   // Game loop: integrate local movement, draw, send at ≤15 Hz (2 Hz idle).
   let lastSend = 0;
@@ -715,22 +742,9 @@ async function main(): Promise<void> {
     }
     wasMovingPrev = moving;
 
-    // Silent-zone presence (see `silentDnd` above): edge-triggered on
-    // entering/leaving a `silentZone`.
-    const nowSilent = map.zones.some((z) => z.silent && zoneContains(z, x, y));
-    if (nowSilent !== inSilentZone) {
-      inSilentZone = nowSilent;
-      if (nowSilent && header.status() !== "dnd") {
-        prevSilentStatus = header.status();
-        silentDnd = true;
-        header.setStatus("dnd");
-      } else if (!nowSilent && silentDnd) {
-        silentDnd = false;
-        const restore = prevSilentStatus;
-        prevSilentStatus = null;
-        if (restore !== null && header.status() === "dnd") header.setStatus(restore);
-      }
-    }
+    // Silent-zone presence (see `applySilentZone` above): edge-triggered
+    // on entering/leaving a `silentZone`.
+    applySilentZone(map.zones.some((z) => z.silent && zoneContains(z, x, y)));
 
     // Paint whatever the frame above (and the event callbacks that ran
     // since the last paint) changed; idle frames are free.

@@ -25,6 +25,9 @@ maps/*
 !maps/office
 server.log
 
+# Local findings / work notes (not for the repo)
+issues.md
+
 # hand-cut avatar source sheets, kept local (see tools/metrocity/merge.py)
 /Metrocity_merged/
 /MetroCity/
