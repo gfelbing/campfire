@@ -29,13 +29,18 @@ pub enum Dir {
 }
 
 /// A user's presence status (the profile menu): `online` (normal calls with
-/// mic + camera), `away` (calls auto-join muted) or `dnd` (no call starts).
+/// mic + camera), `busy` (auto-set when the window loses focus; calls
+/// auto-join muted), `brb` (manual "be right back"; calls auto-join muted)
+/// or `dnd` (no call starts). The legacy wire value `away` (before the
+/// busy/brb split) reads as `busy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     #[default]
     Online,
-    Away,
+    #[serde(alias = "away")]
+    Busy,
+    Brb,
     Dnd,
 }
 
@@ -191,7 +196,7 @@ pub enum ClientMsg {
         on: bool,
     },
     /// The sender's presence status changed (the profile menu): `dnd` opts
-    /// out of proximity calls, `away` auto-joins them muted. Broadcast to
+    /// out of proximity calls, `busy`/`brb` auto-joins them muted. Broadcast to
     /// the room as `ServerMsg::Status` (the user list shows it).
     Status {
         status: Status,
@@ -458,7 +463,7 @@ mod tests {
                 mid: Some(1),
                 bottom: Some(4),
                 top: Some(2),
-                status: Some(Status::Away),
+                status: Some(Status::Busy),
             }],
             call: vec![UserBrief {
                 id: "u_77ab".into(),
@@ -513,11 +518,19 @@ mod tests {
         assert_eq!(from_line::<ClientMsg>(&line).unwrap(), msg);
         let srv = ServerMsg::Status {
             id: "u_1".into(),
-            status: Status::Away,
+            status: Status::Brb,
         };
         let line = to_line(&srv);
-        assert!(line.contains(r#""status":"away""#));
+        assert!(line.contains(r#""status":"brb""#));
         assert_eq!(from_line::<ServerMsg>(&line).unwrap(), srv);
+    }
+
+    #[test]
+    fn legacy_away_status_reads_as_busy() {
+        // Pre-split clients send `away`; it reads as `busy` (issues #3), so
+        // an old client never looks offline or unknown.
+        let srv: ServerMsg = from_line(r#"{"t":"status","id":"u_1","status":"away"}"#).unwrap();
+        assert_eq!(srv, ServerMsg::Status { id: "u_1".into(), status: Status::Busy });
     }
 
     #[test]

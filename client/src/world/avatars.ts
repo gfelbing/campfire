@@ -142,10 +142,11 @@ export class AvatarView {
     this.layoutStatusDot();
   }
 
-  /** Presence dot right of the name: green/amber/red like the Users
-   *  list (`presence-status` in style.css). Absent status = `online`. */
+  /** Presence dot right of the name: colored like the Users list
+   *  (`presence-status` in style.css). Absent status = `online`. */
   setStatus(status: OwnStatus): void {
-    const color = status === "away" ? 0xd4a017 : status === "dnd" ? 0xe06060 : 0x58a858;
+    const color =
+      status === "busy" ? 0xd4a017 : status === "brb" ? 0x4a90d9 : status === "dnd" ? 0xe06060 : 0x58a858;
     this.statusDot.clear().circle(0, 0, 3).fill({ color }).stroke({ width: 1, color: 0x14161a, alpha: 0.6 });
     this.layoutStatusDot();
   }

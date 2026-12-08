@@ -555,24 +555,24 @@ async function main(): Promise<void> {
       void manager.testSwapFrames(width, height);
   }
 
-  // Auto-away (issues.md #1): when the tab/window loses focus with no
-  // active call and `online` status, switch to `away` — flagged as
-  // automatic. On refocus, only an automatic `away` returns to `online`
+  // Auto-busy (issues.md #1, #3): when the tab/window loses focus with no
+  // active call and `online` status, switch to `busy` — flagged as
+  // automatic. On refocus, only an automatic `busy` returns to `online`
   // (a status set manually stays). `dnd` never changes automatically,
   // either direction.
-  let autoAway = false;
+  let autoBusy = false;
   window.addEventListener("blur", () => {
     if (!manager.inCall() && header.status() === "online") {
-      autoAway = true;
-      header.setStatus("away");
+      autoBusy = true;
+      header.setStatus("busy");
     }
   });
   window.addEventListener("focus", () => {
-    if (autoAway) {
-      autoAway = false;
+    if (autoBusy) {
+      autoBusy = false;
       // Still inside a silent zone? Keep the zone's dnd and re-target the
-      // restore (the blur's away is cancelled; leaving the zone later
-      // returns us to online, not to a stale blur-away).
+      // restore (the blur's busy is cancelled; leaving the zone later
+      // returns us to online, not to a stale blur-busy).
       if (inSilentZone && silentDnd) {
         prevSilentStatus = "online";
       } else {
@@ -584,7 +584,7 @@ async function main(): Promise<void> {
   // Silent zones (README roadmap "Map enhancements"): standing inside one
   // is "do not disturb me here", so our presence goes dnd for as long as
   // we are inside — regardless of the status we had (dnd is idempotent);
-  // leaving the zone restores what we came in with. The blur auto-away
+  // leaving the zone restores what we came in with. The blur auto-busy
   // above re-targets its own restore so the zone owns the status while we
   // stand in it. The proximity-audio muting for the zone's occupants is
   // unchanged (server-side `sz` flag).

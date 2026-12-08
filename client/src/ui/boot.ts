@@ -68,7 +68,7 @@ const LOOK_FIELDS = ["skin", "mid", "bottom", "top"] as const;
 /** Presence-status persistence (the profile menu). */
 const STATUS_KEY = "campfire.status";
 
-/** Every fresh load joins `online` (issues.md #1): a persisted `away`/`dnd`
+/** Every fresh load joins `online` (issues.md #1): a persisted `busy`/`brb`/`dnd`
  *  from the previous session no longer survives a reload. */
 export function loadStatus(): OwnStatus {
   try {

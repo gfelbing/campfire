@@ -6,8 +6,10 @@
 export type Dir = "n" | "s" | "e" | "w";
 
 /** Presence status (the profile menu): `online` = normal calls with mic +
- *  camera; `away` = calls auto-join muted; `dnd` = no call starts. */
-export type OwnStatus = "online" | "away" | "dnd";
+ *  camera; `busy` = auto-set when the window loses focus, calls auto-join
+ *  muted; `brb` = manual "be right back", calls auto-join muted; `dnd` =
+ *  no call starts. Wire-compat: the legacy `away` value reads as `busy`. */
+export type OwnStatus = "online" | "busy" | "brb" | "dnd";
 
 export interface UserState {
   id: string;
@@ -154,7 +156,7 @@ export type ClientMsg =
   | { t: "chat"; text: string; scope?: ChatScope }
   | { t: "typing"; on: boolean }
   /** Presence status changed (the profile menu): `dnd` opts out of
-   *  proximity calls, `away` auto-joins them muted. */
+   *  proximity calls, `busy`/`brb` auto-joins them muted. */
   | { t: "status"; status: OwnStatus }
   /** Leave the room immediately (docs/arch/protocol.md): used for room switching, the
    *  server tears the session down right away. */

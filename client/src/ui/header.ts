@@ -25,7 +25,8 @@ interface MapInfo {
 
 const STATUSES: Array<{ id: OwnStatus; label: string }> = [
   { id: "online", label: "Online" },
-  { id: "away", label: "Away" },
+  { id: "busy", label: "Busy" },
+  { id: "brb", label: "Be right back" },
   { id: "dnd", label: "Do not disturb" },
 ];
 

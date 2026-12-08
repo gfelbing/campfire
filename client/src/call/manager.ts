@@ -23,7 +23,7 @@
 //! and the client asks for the mic (`getUserMedia`) on the first
 //! auto-join — walking close is the user's intent. A user can opt out
 //! entirely with the bubble toggle (`sendBubble`).
-import type { UserBrief } from "../net/types";
+import type { OwnStatus, UserBrief } from "../net/types";
 import { MoqCall, type DownlinkStatus, type DownlinkView } from "./moq";
 import { AudioCall } from "./audio";
 import type { AudioDownView, MoqDownHook } from "./types";
@@ -245,12 +245,12 @@ export class CallManager {
     this.send.sendBubble(off);
   }
 
-  /** Presence status changed (the profile menu, or auto-away):
-   *  `away` = calls auto-join muted (mic + camera off); `online` = normal
-   *  calls (mic + camera on); `dnd` = opt out of bubbles entirely. The
-   *  live tracks follow where applicable, and an in-call mute is
+  /** Presence status changed (the profile menu, or auto-busy):
+   *  `busy`/`brb` = calls auto-join muted (mic + camera off); `online` =
+   *  normal calls (mic + camera on); `dnd` = opt out of bubbles entirely.
+   *  The live tracks follow where applicable, and an in-call mute is
    *  re-announced. The 🎤/📷 button prefs are restored by `online`. */
-  setStatus(status: "online" | "away" | "dnd"): void {
+  setStatus(status: OwnStatus): void {
     if (status === "dnd") {
       this.send.sendBubble(true);
       return;

@@ -88,7 +88,7 @@ struct Member {
     bubble_off: bool,
     /// Presence status from the profile menu: `dnd` behaves like
     /// `bubble_off` (set on join/`ClientMsg::Status`, kept in sync with it),
-    /// `away` is only a UI badge + the client's own muted auto-join.
+    /// `busy`/`brb` is only a UI badge + the client's own muted auto-join.
     status: Status,
     /// Set when a disconnected member re-enters via their token, or when a
     /// member hangs up (`call_leave`): exempts them from the bubble-radius

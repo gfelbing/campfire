@@ -270,8 +270,12 @@ body {
   background: #58a858;
 }
 
-.sdot.away {
+.sdot.busy {
   background: #d4a017;
+}
+
+.sdot.brb {
+  background: #4a90d9;
 }
 
 .sdot.dnd {
@@ -1018,7 +1022,7 @@ a.about-repo:hover {
   gap: 0.15rem;
 }
 
-/* status dot before each name (online / away / dnd) */
+/* status dot before each name (online / busy / brb / dnd) */
 .presence-list li {
   display: flex;
   align-items: center;
@@ -1036,8 +1040,12 @@ a.about-repo:hover {
   background: #58a858;
 }
 
-.presence-status.away {
+.presence-status.busy {
   background: #d4a017;
+}
+
+.presence-status.brb {
+  background: #4a90d9;
 }
 
 .presence-status.dnd {
