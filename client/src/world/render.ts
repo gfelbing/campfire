@@ -176,7 +176,13 @@ export async function createWorld(
       }
     }
   }
-  const tileSprite = new Sprite(new Texture(new CanvasSource({ resource: tileCanvas })));
+  // The source carries the bake's resolution: without it a canvas-backed
+  // texture's size IS the canvas's pixel size, so the 2× bake would draw
+  // the map at 2× scale and every tile-unit overlay (zones, walk path,
+  // bubble, avatars, collision) would sit at half size on it.
+  const tileSprite = new Sprite(
+    new Texture(new CanvasSource({ resource: tileCanvas, resolution: tileBakeResolution })),
+  );
   // First child: the tile floor sits under the zones, walk path, bubble and
   // avatars that are added below.
   world.addChild(tileSprite);
