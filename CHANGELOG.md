@@ -4,6 +4,30 @@ All notable releases of campfire. Versions follow calendar-agnostic
 semver; releases are cut by tagging `vX.Y.Z` (the Docker image is built
 and pushed to GHCR on each tag).
 
+## [0.0.37] — 2026-12-09
+
+The straighten-it-out release: the tile seam fix's 2x bake was missing
+the one number that tells the renderer the texture is 2x, so the map
+drew at double size while everything positioned in tile units — zone
+overlays, walk path, proximity bubble, avatars, collision — sat at
+single size on top of it. One attribute later, the map and every
+layer on it line up again.
+
+### Fixed
+
+- Map overlays shifted by the tile seam fix (issues #5 follow-up):
+  the canvas-baked tile texture (0.0.36) was created from its 2x bake
+  canvas without the source's `resolution`, so the texture's size was
+  the canvas's pixel size and the map drew at 2x scale. The tiles
+  looked fine on their own (internally seamless), but zones, the walk
+  path, the proximity bubble, avatars and the collision logic all sit
+  in tile units and appeared at half size on the enlarged map. The
+  source now carries the bake's resolution: the texture's logical size
+  is the map size in tile units again, with the 2x headroom intact.
+  Verified in headless Chrome: probe tiles and both zone overlays are
+  pixel-exact on their tile coordinates, and the seam-free property
+  holds across DPR/zoom/camera configs.
+
 ## [0.0.36] — 2026-12-08
 
 The real-presence release: a camera-off call tile no longer sits black
